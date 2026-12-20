@@ -32,6 +32,10 @@
 #include "command.h"
 #include "studio_review.h"
 #include "studio_shortcuts.h"
+#include "studio_audio.h"
+#include "studio_qc.h"
+#include "studio_tools.h"
+#include "studio_reference.h"
 
 #include "../ass_dialogue.h"
 #include "../ass_file.h"
@@ -511,6 +515,10 @@ namespace cmd {
 	void init_grid() {
 		RegisterStudioReview();
 		RegisterStudioShortcuts();
+		RegisterStudioAudio();
+		RegisterStudioQC();
+		RegisterStudioReference();
+		RegisterStudioTools();
 		reg(std::make_unique<grid_line_next>());
 		reg(std::make_unique<grid_line_next_create>());
 		reg(std::make_unique<grid_line_prev>());

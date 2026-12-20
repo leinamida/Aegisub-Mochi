@@ -5,6 +5,11 @@
     },
     "Default" : {
         "studio/shortcuts" : ["Ctrl-Alt-/"],
+        "studio/audio/tap" : ["Ctrl-Alt-I"],
+        "studio/audio/breath" : ["Ctrl-Alt-O"],
+        "studio/qc/list" : ["Ctrl-Alt-Q"],
+        "studio/reference/open" : ["Ctrl-Alt-C"],
+        "studio/review/undo" : ["Ctrl-Alt-Z"],
         "edit/line/word/prev" : ["Ctrl-Alt-U"],
         "edit/line/word/next" : ["Ctrl-Alt-J"],
         "audio/studio/link" : ["Ctrl-Alt-L"],

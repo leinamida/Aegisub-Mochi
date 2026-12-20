@@ -33,12 +33,34 @@ namespace {
     std::string stamp(int ms) { return agi::Time(ms).GetAssFormatted(ms % 10 != 0); }
     void status(agi::Context *c, std::string text) { c->frame->StatusTimeout(U(text), 3000); }
     const char *const categories[] = {"翻译待定","时间轴","没听清","屏字"};
-    const char *const filters[] = {"全部待查","手动标记","所有改动","文字改动","时间改动","新增与删除"};
+    const char *const filters[] = {"全部待查","手动标记","所有改动","文字改动","时间改动","新增与删除",
+                                   "属性改动","翻译待定","时间轴","没听清","屏字"};
+    using Part = StudioReview::Part;
     bool matches(StudioReview::Item const& item, int f) {
         if (!f) return true;
-        if (item.serial) return f == 1;
-        return f == 2 || (f == 3 && item.text) || (f == 4 && item.timing)
-            || (f == 5 && (!item.before || !item.after));
+        if (item.serial) return f == 1 || (f >= 7 && item.label == filters[f]);
+        return f == 2 || (f == 3 && item.text) || (f == 4 && item.timing) ||
+               (f == 5 && (!item.before || !item.after)) || (f == 6 && item.meta);
+    }
+    int scopePart(int f) {
+        return f == 3 ? Part::Text : f == 4 ? Part::Time : f == 6 ? Part::Meta : Part::All;
+    }
+    bool available(StudioReview::Item const& item, int part) {
+        if (part == Part::ByFilter) return true;
+        if (item.serial) return false;
+        if (part == Part::All) return true;
+        return (part == Part::Text && item.text) || (part == Part::Time && item.timing) ||
+               (part == Part::Meta && item.meta);
+    }
+    bool sameTime(StudioReview::Line const& a, StudioReview::Line const& b) {
+        return a.start == b.start && a.end == b.end;
+    }
+    bool sameMeta(StudioReview::Line const& a, StudioReview::Line const& b) {
+        return a.layer == b.layer && a.margin == b.margin && a.style == b.style &&
+               a.actor == b.actor && a.effect == b.effect;
+    }
+    bool sameItem(StudioReview::Item const& a, StudioReview::Item const& b) {
+        return a.id == b.id && a.serial == b.serial;
     }
     bool mayLeave(agi::Context *c) {
         auto *editor = c->textSelectionController->GetControl();
@@ -91,6 +113,7 @@ void StudioReview::Clear() {
     serial = 0;
     initial.clear();
     checked.clear();
+    undo.reset();
     marks.clear();
     last.reset();
     for (auto const& d : c->ass->Events)
@@ -155,15 +178,30 @@ StudioReview::Items StudioReview::Collect() const {
         if (now) item.row = rows.at(id);
         item.before = prev;
         item.after = now;
-        item.text = !prev || !now || prev->text != now->text;
-        item.timing = !prev || !now || prev->start != now->start || prev->end != now->end;
+        // Structural changes are reviewed once as such. A text-only pass
+        // must never silently approve a removed line or a newly inserted cue.
         if (!prev) item.label = "新增";
         else if (!now) item.label = "删除或注释";
-        else if (item.text && item.timing) item.label = "文字与时间";
-        else if (item.text) item.label = "改字";
-        else if (item.timing) item.label = "改轴";
-        else if (prev->margin != now->margin) item.label = "边距";
-        else item.label = "属性";
+        else {
+            auto i = checked.find(id);
+            auto const& done = i != checked.end() && i->second ? *i->second : *prev;
+            item.text = prev->text != now->text && done.text != now->text;
+            item.timing = !sameTime(*prev,*now) && !sameTime(done,*now);
+            item.meta = !sameMeta(*prev,*now) && !sameMeta(done,*now);
+            if (!item.text && !item.timing && !item.meta) return;
+            if (item.text && item.timing) item.label = "文字与时间";
+            else if (item.text) item.label = "改字";
+            else if (item.timing) item.label = "改轴";
+            if (item.meta) {
+                if (!item.label.empty()) item.label += "、";
+                if (prev->margin == now->margin) item.label += "属性";
+                else {
+                    bool more = prev->actor != now->actor || prev->layer != now->layer ||
+                                prev->effect != now->effect || prev->style != now->style;
+                    item.label += more ? "边距及属性" : "边距";
+                }
+            }
+        }
         result.push_back(std::move(item));
     };
     for (auto const& [id, old] : initial) {
@@ -179,16 +217,85 @@ StudioReview::Items StudioReview::Collect() const {
     return result;
 }
 
-void StudioReview::Approve(Item const& item) {
+bool StudioReview::Approve(Item const& item, int part) {
+    if (!available(item,part)) return false;
+    Approval action;
+    action.id = item.id;
+    action.filter = scope;
     if (item.serial) {
-        std::erase_if(marks, [&](auto const& m){ return m.serial == item.serial; });
+        auto it = std::find_if(marks.begin(),marks.end(),[&](auto const& m){ return sameItem(m,item); });
+        if (it == marks.end()) return false;
+        action.mark = *it;
+        marks.erase(it);
     }
-    else checked[item.id] = item.after;
+    else {
+        if (auto it = checked.find(item.id); it != checked.end()) {
+            action.hadPrevious = true;
+            action.previous = it->second;
+        }
+        if (part == ByFilter) part = scopePart(scope);
+        if (part == All) checked[item.id] = item.after;
+        else {
+            if (!item.before || !item.after || !available(item,part)) return false;
+            auto const& revision = *item.after;
+            auto value = action.previous.value_or(*item.before);
+            if (part == Text) value.text = revision.text;
+            if (part == Time) {
+                value.start = revision.start;
+                value.end = revision.end;
+            }
+            if (part == Meta) {
+                value.layer = revision.layer;
+                value.margin = revision.margin;
+                value.style = revision.style;
+                value.actor = revision.actor;
+                value.effect = revision.effect;
+            }
+            checked[item.id] = std::move(value);
+        }
+    }
+    undo = std::move(action);
+    return true;
 }
 
 void StudioReview::Done(Item const& item) {
-    Approve(item);
+    if (!Approve(item,ByFilter)) return;
     RefreshBar();
+    Persist();
+}
+
+void StudioReview::Undo() {
+    if (mayLeave(c)) UndoApproval(false);
+}
+
+void StudioReview::UndoApproval(bool inList) {
+    if (!CanUndo()) return;
+    auto action = std::move(*undo);
+    undo.reset();
+    if (action.mark) {
+        auto position = std::lower_bound(marks.begin(),marks.end(),action.mark->serial,
+            [](Item const& mark, int number){ return mark.serial < number; });
+        marks.insert(position,*action.mark);
+    }
+    else if (action.hadPrevious) checked[action.id] = std::move(action.previous);
+    else checked.erase(action.id);
+    scope = action.filter;
+    last = std::make_pair(action.id,action.mark ? action.mark->serial : 0);
+    auto items = Pending();
+    auto found = std::find_if(items.begin(),items.end(),[&](auto const& i){
+        return *last == std::make_pair(i.id,i.serial);
+    });
+    if (current && found != items.end()) {
+        ShowItem(*found,items.size());
+        return;
+    }
+    if (found == items.end() && !inList) {
+        // The edit itself may have been undone after confirmation.
+        scope = 0;
+        last.reset();
+    }
+    RefreshBar();
+    status(c,found != items.end() ? "已撤回上次核对，待查项已恢复" : "已撤回上次核对，字幕当前没有对应改动");
     Persist();
 }
 
@@ -206,7 +313,7 @@ StudioReview::Ranges StudioReview::Clips(Items const& items) {
                 add(item.before->start, item.before->end);
         }
         else {
-            if (item.before) add(item.before->start, item.before->end);
+            if (item.before && (item.timing || !item.after)) add(item.before->start, item.before->end);
             if (item.after) add(item.after->start, item.after->end);
         }
     }
@@ -218,7 +325,7 @@ StudioReview::Ranges StudioReview::Clips(Items const& items) {
     return merged;
 }
 
-void StudioReview::Play(Items const& items, bool navigate) {
+void StudioReview::Play(Items const& items, bool navigate, int filter) {
     if (items.empty()) { status(c, "当前没有待回放的项目"); return; }
     if (!mayLeave(c)) return;
     auto const& head = items.front();
@@ -226,7 +333,7 @@ void StudioReview::Play(Items const& items, bool navigate) {
     video->Stop();
     c->audioController->Stop();
     if (navigate) {
-        last = std::make_pair(head.id,head.serial);
+        if (!checks) last = std::make_pair(head.id,head.serial);
         for (auto &d : c->ass->Events) if (d.Id == head.id && !d.Comment) {
             c->selectionController->SetSelectionAndActive({&d},&d);
             break;
@@ -236,7 +343,28 @@ void StudioReview::Play(Items const& items, bool navigate) {
         status(c, "没有加载视频或音频    " + head.label + "  " + stamp(head.time));
         return;
     }
-    auto ranges = Clips(items);
+    Ranges ranges;
+    if ((checks && navigate) || filter == 3 || filter == 6) {
+        // Text and attribute passes only need the current cue. A QC serial
+        // identifies an issue, not a manual playback marker.
+        auto live = items;
+        for (auto& item : live) {
+            if (checks && navigate && item.after) {
+                item.serial = 0;
+                auto& line = *item.after;
+                // Invalid or out-of-range cues can have no playable interval.
+                // Long lines and late cuts should start at the actual finding.
+                if (line.end - line.start > 8000 || item.time < line.start ||
+                    item.time >= line.end || item.time - line.start > 2000) {
+                    line.start = std::max(0,item.time - 750);
+                    line.end = item.time + 750;
+                }
+            }
+            item.timing = false;
+        }
+        ranges = Clips(live);
+    }
+    else ranges = Clips(items);
     status(c, navigate ? head.label + "  " + stamp(head.time) :
            "回放 " + std::to_string(items.size()) + " 条，共 " + std::to_string(ranges.size()) + " 段");
     video->PlayReview(std::move(ranges));
@@ -268,16 +396,21 @@ wxWindow *StudioReview::CreateBar(wxWindow *parent) {
     summary->SetName("mochi-review-summary");
     summary->SetMinSize(bar->FromDIP(wxSize(90,-1)));
     row->Add(summary,1,wxALIGN_CENTER_VERTICAL);
-    auto add = [&](const char *label, const char *help, void (StudioReview::*fn)()) {
+    auto add = [&](const char *label, const char *help, auto fn) {
         auto *btn = new wxButton(bar,wxID_ANY,U(label),wxDefaultPosition,wxDefaultSize,wxBU_EXACTFIT);
         btn->SetToolTip(U(help));
-        btn->Bind(wxEVT_BUTTON,[this,fn](wxCommandEvent&){ (this->*fn)(); });
-        row->Add(btn,0,wxALIGN_CENTER_VERTICAL | wxLEFT,5);
+        btn->Bind(wxEVT_BUTTON,[fn](wxCommandEvent&){ fn(); });
+        row->Add(btn,0,wxALIGN_CENTER_VERTICAL | wxLEFT,4);
+        return btn;
     };
-    add("重听","再听当前疑点",&StudioReview::Replay);
-    add("跳过","保留待查，播放下一项",&StudioReview::Skip);
-    add("核对并继续","确认当前项目，自动播放下一处",&StudioReview::Confirm);
-    add("退出","退出连续返校，保留待查项",&StudioReview::ToggleFlow);
+    add("重听","再听当前疑点",[this]{ Replay(); });
+    add("跳过","保留待查，播放下一项",[this]{ Skip(); });
+    partButtons[0] = add("核字","只核对文字",[this]{ ConfirmPart(Text); });
+    partButtons[1] = add("核轴","只核对时间",[this]{ ConfirmPart(Time); });
+    partButtons[2] = add("属性","只核对边距、样式、层、演员和特效",[this]{ ConfirmPart(Meta); });
+    confirmButton = add("核对并继续","按当前筛选核对并继续",[this]{ Confirm(); });
+    undoButton = add("撤回","撤回上次核对，保留字幕编辑",[this]{ Undo(); });
+    add("退出","退出连续返校，保留待查项",[this]{ ToggleFlow(); });
     auto *outer = new wxBoxSizer(wxVERTICAL);
     outer->Add(row,0,wxEXPAND | wxLEFT | wxRIGHT | wxTOP | wxBOTTOM,6);
     bar->SetSizer(outer);
@@ -286,6 +419,7 @@ wxWindow *StudioReview::CreateBar(wxWindow *parent) {
 }
 
 StudioReview::Items StudioReview::Pending() const {
+    if (checks) return checks();
     auto items = Collect();
     std::erase_if(items,[this](auto const& i){ return !matches(i,scope); });
     return items;
@@ -298,22 +432,45 @@ void StudioReview::RefreshBar() {
     auto items = Pending();
     for (auto const& item : items) {
         if (item.id == current->id && item.serial == current->serial) {
+            current = item;
             DescribeItem(item,items.size());
             return;
         }
     }
-    auto label = U(std::string(filters[scope]) + " " + std::to_string(items.size()) +
+    currentPending = false;
+    UpdateActions();
+    auto label = U(std::string(checks ? "全片质检" : filters[scope]) + " " + std::to_string(items.size()) +
                    "  ·  当前项已移出待查，按「跳过」继续");
     summary->SetLabelText(label);
     summary->SetToolTip(label);
 }
 
 void StudioReview::DescribeItem(Item const& it,size_t count) {
-    std::string label = std::string(filters[scope]) + " " + std::to_string(count) + "  ·  " +
+    currentPending = true;
+    UpdateActions();
+    std::string label = std::string(checks ? "全片质检" : filters[scope]) + " " + std::to_string(count) + "  ·  " +
         it.label + "  " + stamp(it.time) + (it.row ? "  第 " + std::to_string(it.row) + " 行" : "  时间点");
-    if (it.before) label += (it.serial ? "  标记时  " : "  原稿  ") + it.before->text;
+    if (!checks && it.before) label += (it.serial ? "  标记时  " : "  原稿  ") + it.before->text;
     summary->SetLabelText(U(label));
     summary->SetToolTip(U(label));
+}
+
+bool StudioReview::CanConfirm(int part) const {
+    return current && currentPending && (!checks || part == ByFilter) && available(*current,part);
+}
+
+void StudioReview::UpdateActions() {
+    bool separate = !checks && scopePart(scope) == All && current->before && current->after && !current->serial;
+    for (int part = Text; part <= Meta; ++part) {
+        partButtons[part - 1]->Show(separate);
+        partButtons[part - 1]->Enable(CanConfirm(part));
+    }
+    undoButton->Show(!checks);
+    undoButton->Enable(CanUndo());
+    confirmButton->Enable(currentPending);
+    confirmButton->SetLabelText(U(checks ? "已检查" : current->serial ? "确认标记" :
+        scope == 3 ? "只核文字" : scope == 4 ? "只核时间" : scope == 6 ? "只核属性" : "整行核对"));
+    bar->Layout();
 }
 
 void StudioReview::ShowItem(Item item,size_t count) {
@@ -327,20 +484,34 @@ void StudioReview::ShowItem(Item item,size_t count) {
     bar->Show();
     bar->GetParent()->Layout();
     bar->Layout();
-    Play({it},true);
+    Play({it},true,checks ? 0 : scope);
     if (keepFocus && !editor->HasFocus()) editor->SetFocus();
-    Persist();
+    if (!checks) Persist();
 }
 
 void StudioReview::StopFlow(bool stop) {
     if (!current) return;
     current.reset();
+    currentPending = false;
+    checks = {};
+    acknowledge = {};
     if (stop) {
         c->videoController->Stop();
         c->audioController->Stop();
     }
     bar->Hide();
     bar->GetParent()->Layout();
+}
+
+void StudioReview::StartChecks(std::function<Items()> collect,
+                               std::function<void(Item const&)> approve, size_t first) {
+    if (!bar || !collect || !approve || !mayLeave(c)) return;
+    auto items = collect();
+    if (items.empty()) { status(c,"没有待处理的质检项"); return; }
+    StopFlow();
+    checks = std::move(collect);
+    acknowledge = std::move(approve);
+    ShowItem(items[std::min(first,items.size() - 1)],items.size());
 }
 
 void StudioReview::Start(int filter, Item const *first) {
@@ -366,7 +537,7 @@ void StudioReview::ToggleFlow() {
     else Start(scope);
 }
 
-void StudioReview::Advance(bool confirm) {
+void StudioReview::Advance(bool confirm, int part) {
     if (!current || !mayLeave(c)) return;
     auto items = Pending();
     auto it = std::find_if(items.begin(),items.end(),[&](auto const& item) {
@@ -380,8 +551,15 @@ void StudioReview::Advance(bool confirm) {
                 return;
             }
             // Confirm the live revision, not the text from before editing.
-            Approve(*it);
-            it = items.erase(it);
+            auto index = size_t(it - items.begin());
+            if (checks) {
+                if (part != ByFilter) return;
+                acknowledge(*it);
+            }
+            else if (!Approve(*it,part)) return;
+            items = Pending();
+            // A partial confirmation may leave other parts of this row.
+            it = index < items.size() ? items.begin() + index : items.end();
         }
         else ++it;
     }
@@ -390,7 +568,9 @@ void StudioReview::Advance(bool confirm) {
         it = std::find_if(items.begin(),items.end(),[&](auto const& i){ return i.time >= current->time; });
     }
     if (items.empty()) {
+        bool wasChecks = !!checks;
         StopFlow();
+        if (wasChecks) { status(c,"当前质检筛选已完成"); return; }
         auto remaining = Collect().size();
         scope = 0;
         last.reset();
@@ -403,6 +583,9 @@ void StudioReview::Advance(bool confirm) {
 
 void StudioReview::Skip() { Advance(false); }
 void StudioReview::Confirm() { Advance(true); }
+void StudioReview::ConfirmPart(int part) {
+    if (CanConfirm(part)) Advance(true,part);
+}
 void StudioReview::Replay() {
     if (!current || !mayLeave(c)) return;
     auto items = Pending();
@@ -441,6 +624,16 @@ void StudioReview::List() {
     sizer->Add(info,0,wxEXPAND | wxALL,12);
     auto *hint = new wxStaticText(&dlg,wxID_ANY,"");
     sizer->Add(hint,0,wxLEFT | wxRIGHT,14);
+    auto *actions = new wxBoxSizer(wxHORIZONTAL);
+    auto partButton = [&](char const *label) {
+        auto *btn = new wxButton(&dlg,wxID_ANY,U(label),wxDefaultPosition,wxDefaultSize,wxBU_EXACTFIT);
+        actions->Add(btn,0,wxRIGHT,6);
+        return btn;
+    };
+    std::array<wxButton*,4> parts{partButton("只核文字"),partButton("只核时间"),partButton("只核属性"),partButton("整行核对")};
+    actions->AddStretchSpacer();
+    auto *withdraw = partButton("撤回上次核对");
+    sizer->Add(actions,0,wxEXPAND | wxLEFT | wxRIGHT | wxTOP,12);
     auto *footer = new wxBoxSizer(wxHORIZONTAL);
     auto button = [&](int id, const char *label) {
         auto *btn = new wxButton(&dlg,id,U(label));
@@ -462,6 +655,13 @@ void StudioReview::List() {
         int n = list->GetSelection();
         bool valid = n >= 0 && size_t(n) < shown.size();
         for (auto *b : {done,playAll,jump,flow}) b->Enable(valid);
+        withdraw->Enable(CanUndo());
+        for (int part = Text; part <= All; ++part) {
+            parts[part - 1]->Show(part != scopePart(scope));
+            parts[part - 1]->Enable(valid && available(shown[n],part));
+        }
+        done->SetLabelText(U(scope == 3 ? "只核文字" : scope == 4 ? "只核时间" : scope == 6 ? "只核属性" :
+            valid && shown[n].serial ? "确认标记" : "整行核对"));
         if (!valid) {
             info->ChangeValue(U(filter->GetSelection() ? "当前筛选没有待查项目，可切换到「全部待查」。" :
                 "暂无待查项目。播放时可用「校对 → 播放中标记」，本轮文字、时间和边距修改会自动列出。"));
@@ -494,8 +694,8 @@ void StudioReview::List() {
         hint->SetLabel(U(!notice.empty() ? notice : filename.empty() ?
             "未命名字幕请先保存，才能跨次恢复返校进度。" :
             "返校进度保存在本机。修改字幕后请保存，重开同一文件即可继续。"));
-        dlg.Layout();
         update();
+        dlg.Layout();
     };
     populate(-1);
     dlg.Fit();
@@ -506,6 +706,20 @@ void StudioReview::List() {
     });
     list->Bind(wxEVT_LISTBOX,[&](wxCommandEvent&){ update(); });
     list->Bind(wxEVT_LISTBOX_DCLICK,[&](wxCommandEvent&){ if (jump->IsEnabled()) dlg.EndModal(wxID_OK); });
+    withdraw->Bind(wxEVT_BUTTON,[&](wxCommandEvent&){
+        UndoApproval(true);
+        filter->SetSelection(scope);
+        populate(-1);
+    });
+    for (int part = Text; part <= All; ++part) {
+        parts[part - 1]->Bind(wxEVT_BUTTON,[&,part](wxCommandEvent&){
+            int i = list->GetSelection();
+            if (i >= 0 && size_t(i) < shown.size() && Approve(shown[i],part)) {
+                Persist();
+                populate(i);
+            }
+        });
+    }
     done->Bind(wxEVT_BUTTON,[&](wxCommandEvent&){
         int i = list->GetSelection();
         if (i>=0 && size_t(i)<shown.size()) { Done(shown[i]); populate(i); }
@@ -516,9 +730,9 @@ void StudioReview::List() {
     int action = dlg.ShowModal();
     if (priorScope != scope) Persist();
     int i = list->GetSelection();
-    if (action == wxID_OK && i>=0 && size_t(i)<shown.size()) Play({shown[i]},true);
+    if (action == wxID_OK && i>=0 && size_t(i)<shown.size()) Play({shown[i]},true,scope);
     else if (action == wxID_FORWARD && i>=0 && size_t(i)<shown.size()) Start(filter->GetSelection(),&shown[i]);
-    else if (action == wxID_APPLY && !shown.empty()) Play(shown,false);
+    else if (action == wxID_APPLY && !shown.empty()) Play(shown,false,scope);
 }
 
 namespace {
@@ -536,13 +750,21 @@ struct ReviewCommand final : cmd::Command {
         return action > 8 ? cmd::COMMAND_VALIDATE : cmd::COMMAND_NORMAL;
     }
     bool IsActive(const agi::Context *c) override { return c && c->studioReview && c->studioReview->InFlow(); }
-    bool Validate(const agi::Context *c) override { return action <= 8 || IsActive(c); }
+    bool Validate(const agi::Context *c) override {
+        if (!c || !c->studioReview) return false;
+        auto& review = *c->studioReview;
+        if (action == 15) return review.CanUndo();
+        if (action >= 11) return review.CanConfirm(action - 10);
+        return action <= 8 || IsActive(c);
+    }
     void operator()(agi::Context *c) override {
         auto &review = *c->studioReview;
         if (action < 4) { review.Mark(action); return; }
         if (action == 8) { review.ToggleFlow(); return; }
         if (action == 9) { review.Confirm(); return; }
         if (action == 10) { review.Replay(); return; }
+        if (action == 15) { review.Undo(); return; }
+        if (action >= 11) { review.ConfirmPart(action - 10); return; }
         if (!mayLeave(c)) return;
         if (action == 4) review.List();
         else if (action == 5) review.Next();
@@ -573,6 +795,11 @@ void RegisterStudioReview() {
     add("studio/review/play","只回放改过的地方","连续回放未核对的修改区间，合并重合片段",6);
     add("studio/review/reset","开始新一轮校对…","以当前字幕为原稿，重新记录标记和改动",7);
     add("studio/review/flow","连续返校","从待查项开始逐条回放，再按一次退出",8);
-    add("studio/review/confirm","核对并继续","确认当前项目并回放下一处",9);
+    add("studio/review/confirm","核对并继续","按当前筛选核对并回放下一处",9);
     add("studio/review/replay","重听当前疑点","回放当前项目并返回对应的字幕行",10);
+    add("studio/review/confirm/text","只核对文字","连续返校中只确认文字改动",11);
+    add("studio/review/confirm/time","只核对时间","连续返校中只确认时间改动",12);
+    add("studio/review/confirm/meta","只核对属性","连续返校中只确认边距、样式、层、演员和特效",13);
+    add("studio/review/confirm/all","整行核对","确认当前行的所有改动，保留手动标记",14);
+    add("studio/review/undo","撤回上次核对","恢复上次确认的改动或手动标记，字幕内容保持不变",15);
 }

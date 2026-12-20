@@ -70,7 +70,7 @@ python3 studio/tests/macos/check.py --build build-studio --regress --compile-onl
 python3 studio/tests/macos/check.py --build build-studio --regress --assets build-studio/Aegisub.app
 ```
 
-Launch the printed test executable once with no arguments. It opens a real window, uses a disposable profile and checks the shortcut guide, editing, timing, flash repairs, playback and review recovery. Inspect the printed `integration.log` path for the final `RESULT OK` line. Omit `--regress` for just the shortcut guide and migration checks. Keep test bundles separate from release artifacts.
+Launch the printed test executable once with no arguments. It opens a real window, uses a disposable profile and checks the shortcut guide, editing, timing, flash repairs, playback and review recovery. Inspect the printed `integration.log` path for the final `RESULT OK` line. The regression suite also generates a short PCM noise fixture for tap timing and pause detection. It tests field approvals, review undo, quality check queues, toolbar visibility, reference imports and timing transfer without using a personal document. Omit `--regress` for just the shortcut guide and migration checks. Keep test bundles separate from release artifacts.
 
 For the optional video matching suite, add `--video-sample /path/to/test.mp4` to the runnable `--regress` build. Use a trusted synthetic 960 × 540 MP4 tagged TV.601. The fixture copies the file into its disposable profile, exercises cancel, per-field preferences, automatic matching, undo/redo and existing documents, and logs `NATIVE VIDEO MATCH PASS`. No test media is bundled in the application.
 

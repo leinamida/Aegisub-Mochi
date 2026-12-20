@@ -23,7 +23,9 @@ def finish(build, notices=None):
         contents = temp / "Contents"
         exe = contents / "MacOS/aegisub"
         data = exe.read_bytes()
-        for key in (b"studio/shortcuts", b"studio/review/flow", b"Aegisub Mochi Beta 3", b"audio/studio/link", b"time/qc/list"):
+        for key in (b"studio/shortcuts", b"studio/review/flow", b"Aegisub Mochi Beta 3", b"audio/studio/link",
+                    b"time/qc/list", b"studio/actions/toggle", b"studio/audio/tap", b"studio/audio/breath",
+                    b"studio/review/confirm/meta", b"studio/review/undo", b"studio/qc/list", b"studio/reference/open"):
             if key not in data:
                 raise RuntimeError(f"Missing Mochi feature: {key!r}")
         exe.rename(exe.with_name("Aegisub-Mochi-Beta3"))

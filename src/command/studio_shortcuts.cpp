@@ -31,7 +31,7 @@ wxString U(const char *text) { return wxString::FromUTF8(text); }
 enum Group { All, Navigate, Timing, Edit, Mark, Review, Check, Audio, General, Display };
 constexpr const char *groups[] = {
 	"全部分类", "换句试听", "双句打轴", "拆句挪词", "播放标记",
-	"返校回放", "闪帧检查", "音频区", "常用操作", "频谱显示"
+	"返校回放", "质检与对照", "音频区", "常用操作", "频谱显示"
 };
 
 struct Entry {
@@ -45,6 +45,19 @@ struct Entry {
 // Keep explanations independent of the user's current bindings. These rows
 // are for reference only. Selecting a row never invokes an editor command.
 constexpr Entry entries[] = {
+	{Timing, "studio/audio/tap", "边播边打", "选择一组同样式对白。P 播放或暂停，空格记起点或接缝，回车收尾，删除键撤回上一个点。预览后再应用。"},
+	{Timing, "studio/audio/breath", "智能气口吸附", "在句首、句尾或接缝附近找声音变化，对比试听后再应用。没有可信的停顿可以取消。"},
+	{Edit, "studio/joint/split", "拆句后找气口", "先按可见字数拆句，再试听接缝候选。取消调轴会保留拆句，撤销时调轴和拆句各一步。"},
+	{Edit, "studio/joint/prev", "上挪并调轴", "选中句首，先挪到上句，再查找两句间的气口。没找到也会保留挪词。"},
+	{Edit, "studio/joint/next", "下挪并调轴", "选中句尾，先挪到下句，再查找两句间的气口。没找到也会保留挪词。"},
+	{Review, "studio/review/confirm/text", "只核对文字", "只通过改字，时间和属性仍可留给下一轮。"},
+	{Review, "studio/review/confirm/time", "只核对时间", "确认起点与终点，保留未核对的文字和属性。"},
+	{Review, "studio/review/confirm/meta", "只核对属性", "核对样式、图层、边距、演员和效果。"},
+	{Review, "studio/review/confirm/all", "整行核对", "一次确认这行的所有改动。手动标记另外确认。"},
+	{Review, "studio/review/undo", "撤回上次核对", "按错核对时用它，把上一项放回待查。只改核对记录，撤销字幕编辑仍用 ⌘Z。"},
+	{Check, "studio/qc/list", "全片智能质检", "按样式检查整稿的时间、阅读速度、文字和标签。可筛选、定位、忽略或连续返校。"},
+	{Check, "studio/reference/open", "双稿对照", "只读载入另一份 ASS 或 SRT，检查漏句、错位和数字差异。可先校准偏移，再逐项取时间或补空行。"},
+	{Display, "studio/actions/toggle", "快捷操作栏", "在字幕表上方显示或隐藏常用操作。选中文字、播放或返校时会切换右侧按钮。"},
 	{Navigate, "grid/line/prev/style", "同样式上一句", "按表格顺序往上找，跳过其他样式与注释。到开头停下。"},
 	{Navigate, "grid/line/next/style", "同样式下一句", "按表格顺序往下找。对白和屏字样式不同时，可跳过屏字。"},
 	{Navigate, "grid/line/prev/style/play", "上一句并试听", "回到上一条同样式对白，立即重听整句。需要载入音频。"},
@@ -65,7 +78,7 @@ constexpr Entry entries[] = {
 	{Mark, "studio/mark/sign", "标记屏字", "画面里的招牌、字幕条或注释待补时使用。可在校对记录里筛选手动标记。"},
 	{Review, "studio/review/list", "打开校对记录", "对照原稿、时间和边距，筛选标记或改动。进度保存在本机，换稿时旧进度会受保护，恢复原版本后可重新打开。"},
 	{Review, "studio/review/flow", "开始或退出连续返校", "自动定位、回放待查项。再按一次退出，重开时延续上次筛选和位置。到「校对记录」切换范围。"},
-	{Review, "studio/review/confirm", "确认并播下一处", "核对当前项目并自动播放下一项。手动标记与文字修改分别核对。改过的内容要记得保存字幕。"},
+	{Review, "studio/review/confirm", "确认并播下一处", "按当前筛选核对并播放下一项。只查文字、时间或属性时仅确认对应部分，手动标记独立。改稿后记得保存。"},
 	{Review, "studio/review/replay", "重听当前疑点", "连续返校中重新播放当前项目，不改变核对状态。"},
 	{Review, "studio/review/next", "下一处待校对", "依次定位并回放手动标记和改动。到达末尾会循环。"},
 	{Review, "studio/review/play", "只回放改动", "连播尚未核对的修改，跳过纯手动标记。时间改动会兼顾原时段和新时段，重合片段会合并。"},

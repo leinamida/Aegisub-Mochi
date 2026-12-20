@@ -33,6 +33,7 @@
 
 #include "frame_main.h"
 #include "command/studio_review.h"
+#include "command/studio_tools.h"
 
 #include "include/aegisub/context.h"
 #include "include/aegisub/menu.h"
@@ -210,6 +211,7 @@ void FrameMain::InitContents() {
 	MainSizer = new wxBoxSizer(wxVERTICAL);
 	MainSizer->Add(new wxStaticLine(Panel),0,wxEXPAND,0);
 	MainSizer->Add(TopSizer,0,wxEXPAND,0);
+	MainSizer->Add(CreateStudioTools(Panel, context.get()),0,wxEXPAND,0);
 	MainSizer->Add(context->studioReview->CreateBar(Panel),0,wxEXPAND,0);
 	MainSizer->Add(context->subsGrid,1,wxEXPAND,0);
 	Panel->SetSizer(MainSizer);

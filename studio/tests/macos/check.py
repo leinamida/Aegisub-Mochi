@@ -48,7 +48,7 @@ def seed_profile(profile):
         if name == "default":
             default["subtitle/find"] = ["Ctrl-Alt-/"]
         if name == "context":
-            keys["Audio"]["audio/play/line"] = ["Ctrl-Alt-/"]
+            keys["Audio"]["audio/play/line"] = ["Ctrl-Alt-/", "Ctrl-Alt-O"]
         if name == "custom":
             default["studio/shortcuts"] = ["Ctrl-Alt-Y"]
         write_json(path / "hotkey.json", keys)

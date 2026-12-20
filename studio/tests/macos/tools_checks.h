@@ -1,0 +1,105 @@
+// Executed in the isolated macOS regression harness only.
+void tools_checks(agi::Context *c) {
+    auto *bar = wxWindow::FindWindowByName("mochi-actions",c->frame);
+    check(bar && bar->IsShown(),"native action bar is visible by default");
+    for (auto [key,name] : {std::pair{"I","studio/audio/tap"},std::pair{"O","studio/audio/breath"},
+                            std::pair{"Q","studio/qc/list"},std::pair{"C","studio/reference/open"},
+                            std::pair{"Z","studio/review/undo"}}) {
+        auto *b = wxWindow::FindWindowByName(name,bar);
+        check(b && b->GetToolTipText().Contains(to_wx(std::string("⌘⌥")+key)),std::string("bar tooltip ")+name);
+        for (auto zone : {"Subtitle Edit Box","Audio","Subtitle Grid"})
+            check(hotkey::inst->Scan(zone,std::string("Ctrl-Alt-")+key,false)==name,std::string("new command ")+name+" in "+zone);
+    }
+    cmd::call("studio/actions/toggle",c);
+    check(!bar->IsShown() && !OPT_GET("Studio/Action Bar")->GetBool(),"hide toolbar via persisted option");
+    cmd::call("studio/actions/toggle",c);
+    check(bar->IsShown(),"restore toolbar");
+    auto &s = *c->subsController;
+    auto &e = c->ass->Events;
+    auto dir = c->path->Decode("?user");
+    auto file = dir / "参考原文.srt";
+    std::string contents =
+        "1\n00:00:00,500 --> 00:00:01,294\n12 books\n\n"
+        "2\n00:00:01,603 --> 00:00:01,999\nMissing\n\n"
+        "3\n00:00:02,100 --> 00:00:04,000\nJoin\n\n"
+        "4\n00:00:04,000 --> 00:00:05,000\nFirst\n\n"
+        "5\n00:00:05,000 --> 00:00:06,000\nSecond\n\n";
+    std::ofstream(file) << contents;
+    auto& first = e.front();
+    first.Start=200; first.End=1100; first.Text="{\\blur3}１３ 本书";
+    for (auto [a,b] : {std::pair{2100,3000},std::pair{3000,4000},std::pair{4000,6000},std::pair{7000,8000}}) {
+        auto *l = new AssDialogue;
+        l->Start=a; l->End=b; l->Text="后文";
+        e.push_back(*l);
+    }
+    c->ass->Commit("prepare reference fixture",AssFile::COMMIT_DIAG_FULL|AssFile::COMMIT_DIAG_ADDREM);
+    c->selectionController->SetSelectionAndActive({&first},&first);
+    s.Save(dir/"双稿.ass");
+    OpenStudioReference(c,file);
+    auto *dlg = dynamic_cast<wxDialog*>(wxWindow::FindWindowByName("mochi-reference"));
+    check(dlg && dlg->IsShown() && IsStudioReference(c,file) && !s.IsModified(),"read-only SRT window loaded without modifying main");
+    bool rejected = false;
+    try { s.Save(file); } catch (agi::Exception const&) { rejected=true; }
+    check(rejected && s.Filename()==dir/"双稿.ass","save-as to active reference rejected before changing file identity");
+    auto *list = bytype<wxListCtrl>(dlg);
+    check(list && list->GetItemCount()==6,"reference joins, splits and unmatched primary preserved");
+    auto label = [&](int n,const char *text){return list->GetItemText(n).Contains(to_wx(text));};
+    check(label(0,"数字不同") && label(0,"疑错位") && label(1,"疑漏句") && label(2,"多句对一") &&
+          label(3,"一句对多") && label(4,"一句对多") && label(5,"仅主稿"),"reference classification");
+    auto pick = [&](int i) {
+        list->SetItemState(i,wxLIST_STATE_SELECTED|wxLIST_STATE_FOCUSED,wxLIST_STATE_SELECTED|wxLIST_STATE_FOCUSED);
+        wxListEvent ev(wxEVT_LIST_ITEM_SELECTED,list->GetId());
+        ev.SetEventObject(list);
+        list->GetEventHandler()->ProcessEvent(ev);
+    };
+    auto button = [&](const char *title, bool invoke=true) {
+        auto *b = dynamic_cast<wxButton*>(wxWindow::FindWindowByLabel(to_wx(title),dlg));
+        check(b!=nullptr,std::string("reference button ")+title);
+        if (invoke) {
+            check(b->IsEnabled(),std::string("enabled ")+title);
+            wxCommandEvent ev(wxEVT_BUTTON,b->GetId());
+            ev.SetEventObject(b);
+            b->GetEventHandler()->ProcessEvent(ev);
+        }
+        return b;
+    };
+    pick(2);
+    check(!button("取参考时间",false)->IsEnabled(),"ambiguous timing transfer blocked");
+    pick(0);
+    button("与主稿当前行对齐");
+    check(!label(0,"疑错位") && !s.IsModified(),"apply a temporary offset without editing");
+    button("归零");
+    pick(0);
+    button("取参考时间");
+    check(e.front().Start.GetMilliseconds()==500 && e.front().End.GetMilliseconds()==1290 &&
+          e.front().Text.get()=="{\\blur3}１３ 本书" && s.IsModified(),"transfer quantizes to ASS and keeps original text");
+    pick(1);
+    button("补空行");
+    auto *now = c->selectionController->GetActiveLine();
+    check(e.size()==6 && now->Text.get().empty() && now->Start.GetMilliseconds()==1600 && now->End.GetMilliseconds()==2000 &&
+          now->Style.get()=="Default" && label(1,"待填"),"insert one blank translated cue in order");
+    s.Undo();
+    check(e.size()==5 && !button("取参考时间",false)->IsEnabled(),"stale reference selection invalidated on undo");
+    s.Undo();
+    check(e.front().Start.GetMilliseconds()==200 && !s.IsModified(),"both reference operations undo separately");
+    e.front().Text="{\\move(0,0,30,30)}１３ 本书";
+    c->ass->Commit("test animated line",AssFile::COMMIT_DIAG_TEXT);
+    button("归零");
+    pick(0);
+    check(!button("取参考时间",false)->IsEnabled(),"timed effects protected, unlike static blur");
+    s.Undo();
+    std::ifstream input(file);
+    check(std::string(std::istreambuf_iterator<char>(input),{})==contents,"reference bytes unchanged");
+    auto ass = dir / "参考.ass";
+    std::ofstream(ass) << "[Script Info]\nScriptType: v4.00+\n\n"
+        "[Aegisub Project Garbage]\nVideo File: nonexistent.mp4\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Comment: 0,0:00:00.10,0:00:01.00,Default,,0,0,0,,ignored\n"
+        "Dialogue: 0,0:00:00.20,0:00:01.10,Default,,0,0,0,,{\\blur5}13 books\n";
+    OpenStudioReference(c,ass);
+    check(!IsStudioReference(c,file) && IsStudioReference(c,ass) && !c->project->VideoProvider() &&
+          list->GetItemCount()==5 && label(0,"匹配"),"ASS replaces SRT, ignoring comments, links and tag digits");
+    c->project->CloseSubtitles();
+    check(!IsStudioReference(c,ass) && !s.IsModified() && e.size()==1,"reference detaches when replacing the main document");
+    log << "TOOLS AND REFERENCE PASS" << std::endl;
+}

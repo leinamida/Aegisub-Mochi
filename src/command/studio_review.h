@@ -3,6 +3,7 @@
 #include <libaegisub/signal.h>
 #include <array>
 #include <deque>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -11,6 +12,7 @@
 
 class AssDialogue;
 class wxWindow;
+class wxButton;
 class wxStaticText;
 namespace agi { struct Context; }
 
@@ -28,7 +30,7 @@ public:
         int id = 0, row = 0, time = 0, serial = 0;
         std::string label;
         std::optional<Line> before, after;
-        bool text = false, timing = false;
+        bool text = false, timing = false, meta = false;
     };
     using Items = std::vector<Item>;
     using Ranges = std::deque<std::pair<int,int>>;
@@ -40,11 +42,18 @@ public:
     static Ranges Clips(Items const&);
     void Next();
     void List();
-    void Play(Items const& items, bool navigate);
+    void Play(Items const& items, bool navigate, int filter = 0);
     wxWindow *CreateBar(wxWindow *parent);
     bool InFlow() const { return current.has_value(); }
     void ToggleFlow();
     void Confirm();
+    enum Part { ByFilter, Text, Time, Meta, All };
+    bool CanConfirm(int part) const;
+    void ConfirmPart(int part);
+    bool CanUndo() const { return !checks && undo.has_value(); }
+    void Undo();
+    void StartChecks(std::function<Items()> collect,
+                     std::function<void(Item const&)> approve, size_t first = 0);
     void Replay();
     void Skip();
 private:
@@ -52,7 +61,16 @@ private:
     agi::Context *c;
     agi::signal::Connection opened, saved, changed;
     std::map<int, Line> initial;
+    // Each approved field group remembers its own value. Groups not yet
+    // reviewed keep their original value. A null line approves a deletion.
     std::map<int, std::optional<Line>> checked;
+    struct Approval {
+        int id = 0, filter = 0;
+        bool hadPrevious = false;
+        std::optional<Line> previous;
+        std::optional<Item> mark;
+    };
+    std::optional<Approval> undo;
     Items marks;
     int serial = 0;
     std::optional<std::pair<int,int>> last;
@@ -73,15 +91,23 @@ private:
     void OnSave(const char *encoding);
     wxWindow *bar = nullptr;
     wxStaticText *summary = nullptr;
+    std::array<wxButton*,3> partButtons{};
+    wxButton *undoButton = nullptr, *confirmButton = nullptr;
     int scope = 0;
+    // The QC queue is temporary and never alters a project's review cursor.
+    std::function<Items()> checks;
+    std::function<void(Item const&)> acknowledge;
+    bool currentPending = false;
     std::optional<Item> current;
     Items Pending() const;
     void Start(int filter, Item const *first = nullptr);
     void ShowItem(Item item, size_t count);
     void RefreshBar();
     void DescribeItem(Item const& item, size_t count);
-    void Approve(Item const& item);
+    bool Approve(Item const& item, int part);
+    void UndoApproval(bool inList);
+    void UpdateActions();
     void StopFlow(bool stop = true);
-    void Advance(bool confirm);
+    void Advance(bool confirm, int part = ByFilter);
 };
 void RegisterStudioReview();

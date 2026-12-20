@@ -138,7 +138,12 @@ void init() {
 
 	for (auto const& [name, key] : {std::pair{"studio/review/flow", "Ctrl-Alt-7"},
 	                               std::pair{"studio/review/confirm", "Ctrl-Alt-8"},
-	                               std::pair{"studio/review/replay", "Ctrl-Alt-9"}}) {
+	                               std::pair{"studio/review/replay", "Ctrl-Alt-9"},
+	                               std::pair{"studio/audio/tap", "Ctrl-Alt-I"},
+	                               std::pair{"studio/audio/breath", "Ctrl-Alt-O"},
+	                               std::pair{"studio/qc/list", "Ctrl-Alt-Q"},
+	                               std::pair{"studio/reference/open", "Ctrl-Alt-C"},
+	                               std::pair{"studio/review/undo", "Ctrl-Alt-Z"}}) {
 		if (boost::find(migrations, name) != end(migrations)) continue;
 		auto updated = inst->GetHotkeyMap();
 		if (!updated.count(name) && std::none_of(updated.begin(), updated.end(),
@@ -276,7 +281,9 @@ static bool check(std::string_view context, agi::Context *c, int key_code, int m
 	auto command = inst->Scan(context, combo, OPT_GET("Audio/Medusa Timing Hotkeys")->GetBool());
 	if (!command.empty()) {
 		if (repeat && (command == "studio/shortcuts" || command == "studio/review/flow" ||
-		               command == "studio/review/confirm")) return true;
+		               command.starts_with("studio/review/confirm") || command == "studio/review/undo" ||
+		               command.starts_with("studio/audio/") || command == "studio/qc/list" ||
+		               command == "studio/reference/open")) return true;
 		cmd::call(command, c);
 		return true;
 	}

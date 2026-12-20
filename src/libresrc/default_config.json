@@ -1,5 +1,6 @@
 {
 	"Studio" : {
+		"Action Bar" : true,
 		"Match New Video" : 0,
 		"Link" : false,
 		"Labels" : true,

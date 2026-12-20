@@ -10,12 +10,13 @@ namespace studio::review {
 // SRT writes a sorted, non-overlapping timeline. A single edit can therefore
 // produce several cues, or several original lines can share just one cue.
 // Work on journal copies, leaving the editor's rows and undo IDs untouched.
+template<class Undo>
 inline void project_srt(std::vector<StudioReview::Line> const& saved,
                         std::vector<StudioReview::Line> const& disk,
                         std::map<int, StudioReview::Line>& initial,
                         std::map<int, std::optional<StudioReview::Line>>& checked,
                         StudioReview::Items& marks,
-                        std::optional<std::pair<int, int>>& last) {
+                        std::optional<std::pair<int, int>>& last, Undo& action) {
     using Line = StudioReview::Line;
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("Cannot associate saved SRT cues with the review journal");
@@ -96,9 +97,9 @@ inline void project_srt(std::vector<StudioReview::Line> const& saved,
             cues[span.anchor].edits.push_back(row);
     }
 
-    for (auto& mark : marks) {
+    auto mapMark = [&](StudioReview::Item& mark) {
         auto found = spans.find(mark.id);
-        if (found == spans.end()) continue; // deleted line or a time-only mark
+        if (found == spans.end()) return; // deleted line or a time-only mark
         auto [begin, end, anchor] = found->second;
         for (size_t i = begin; i < end; ++i) {
             if (disk[i].start <= mark.time && mark.time < disk[i].end) {
@@ -109,15 +110,22 @@ inline void project_srt(std::vector<StudioReview::Line> const& saved,
         mark.id = disk[anchor].id;
         if (mark.before) mark.before->id = mark.id;
         if (last && last->second == mark.serial) last->first = mark.id;
+    };
+    for (auto& mark : marks) mapMark(mark);
+    if (action && action->mark) {
+        mapMark(*action->mark);
+        action->id = action->mark->id;
     }
     if (last && !last->second) {
         auto found = spans.find(last->first);
         if (found != spans.end()) last->first = disk[found->second.anchor].id;
     }
 
-    auto approved = [&](Line const& row) {
+    auto approved = [&](Line const& row, bool prior = false) -> Line const* {
+        if (prior && action && action->id == row.id)
+            return action->previous ? &*action->previous : nullptr;
         auto it = checked.find(row.id);
-        return it != checked.end() && it->second == row;
+        return it != checked.end() && it->second ? &*it->second : nullptr;
     };
     for (size_t i = 0; i < disk.size(); ++i) {
         auto const& now = disk[i];
@@ -168,20 +176,54 @@ inline void project_srt(std::vector<StudioReview::Line> const& saved,
             }
         }
         if (!stacked && original) base.text = std::move(*original);
-        if (!added) initial[now.id] = std::move(base);
-        // A merged cue may only be approved if every contributing edit was
-        // approved at exactly the revision that produced this file.
-        if (std::all_of(edits.begin(), edits.end(), [&](auto r) { return approved(*r); }))
-            checked[now.id] = now;
+        if (!added) initial[now.id] = base;
+        // All edits contributing to a merged field must have passed review.
+        // Project the pre-approval state through the exact same cue mapping.
+        auto projectApproval = [&](bool prior) -> std::optional<Line> {
+            bool text = true, timing = true;
+            for (auto row : edits) {
+                auto done = approved(*row,prior);
+                if (added) {
+                    if (!done || *done != *row) return {};
+                    continue;
+                }
+                auto const& old = initial.at(row->id);
+                if (old.text != row->text && (!done || done->text != row->text))
+                    text = false;
+                if ((old.start != row->start || old.end != row->end) &&
+                    (!done || done->start != row->start || done->end != row->end))
+                    timing = false;
+            }
+            if (added) return now;
+            auto value = base;
+            if (text) value.text = now.text;
+            if (timing) { value.start = now.start; value.end = now.end; }
+            if (value == base) return {};
+            return value;
+        };
+        auto value = projectApproval(false);
+        if (value) checked[now.id] = value;
+        if (action && !action->mark && std::any_of(edits.begin(),edits.end(),
+            [&](auto row){ return row->id == action->id; })) {
+            action->previous = projectApproval(true);
+            action->hadPrevious = bool(action->previous);
+            action->id = now.id;
+            if (action->previous == value) action.reset();
+        }
     }
     for (auto const& row : saved) {
         // StripComments also drops empty dialogue. An already-empty original
         // must not turn into a deletion, but a cleared line is still a change.
         if (row.text.empty() && initial.count(row.id) && !initial.at(row.id).text.empty()) {
-            if (approved(row)) checked[row.id] = std::nullopt;
+            if (auto done = approved(row); done && *done == row) checked[row.id] = std::nullopt;
             else checked.erase(row.id);
+            if (action && !action->mark && action->id == row.id) {
+                action->hadPrevious = action->previous == row;
+                action->previous.reset();
+            }
             continue;
         }
+        if (action && !action->mark && action->id == row.id) action.reset();
         initial.erase(row.id);
         checked.erase(row.id);
     }

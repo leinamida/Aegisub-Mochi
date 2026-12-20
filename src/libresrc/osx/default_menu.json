@@ -67,8 +67,25 @@
         { "command" : "grid/swap" },
         { "command" : "tool/line/select" }
     ],
+    "main/proofread/parts" : [
+        { "command" : "studio/review/confirm/text" },
+        { "command" : "studio/review/confirm/time" },
+        { "command" : "studio/review/confirm/meta" },
+        { "command" : "studio/review/confirm/all" }
+    ],
+    "main/proofread/joint" : [
+        { "command" : "studio/joint/split" },
+        { "command" : "studio/joint/prev" },
+        { "command" : "studio/joint/next" }
+    ],
     "main/proofread" : [
         { "command" : "studio/shortcuts" },
+        { "command" : "studio/actions/toggle" },
+        {},
+        { "command" : "studio/audio/tap" },
+        { "command" : "studio/audio/breath" },
+        { "command" : "studio/qc/list" },
+        { "command" : "studio/reference/open" },
         {},
         { "submenu" : "main/proofread/audio", "text" : "双句打轴与试听" },
         { "command" : "time/qc/next" },
@@ -78,11 +95,14 @@
         { "command" : "studio/review/list" },
         { "command" : "studio/review/flow" },
         { "command" : "studio/review/confirm" },
+        { "submenu" : "main/proofread/parts", "text" : "分项核对" },
+        { "command" : "studio/review/undo" },
         { "command" : "studio/review/replay" },
         { "command" : "studio/review/next" },
         { "command" : "studio/review/play" },
         { "command" : "studio/review/reset" },
         {},
+        { "submenu" : "main/proofread/joint", "text" : "拆句与挪词后找气口" },
         { "command" : "edit/line/word/prev" },
         { "command" : "edit/line/word/next" },
         {},

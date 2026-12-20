@@ -237,6 +237,7 @@ void StudioReview::Persist() {
         std::ostringstream out;
         out << std::quoted(filename) << ' ' << signature << ' ' << diskIds.size() << '\n';
         for (auto id : diskIds) out << id << ' ';
+        auto action = undo;
         auto emit = [&](auto const& baseline, auto const& approved, Items const& pending, auto const& cursor) {
             out << '\n' << baseline.size() << '\n';
             for (auto const& [id,line] : baseline) put(out,line);
@@ -246,13 +247,25 @@ void StudioReview::Persist() {
                 if (line) put(out,*line);
             }
             out << pending.size() << '\n';
-            for (auto const& mark : pending) {
+            auto writeMark = [&](Item const& mark) {
                 out << mark.id << ' ' << mark.time << ' ' << mark.serial << ' '
                     << std::quoted(mark.label) << ' ' << int(mark.before.has_value()) << '\n';
                 if (mark.before) put(out,*mark.before);
-            }
+            };
+            for (auto const& mark : pending) writeMark(mark);
             out << (cursor ? cursor->first : 0) << ' ' << (cursor ? cursor->second : 0)
                 << ' ' << scope << '\n';
+            // The most recent confirmation is reversible independently of
+            // subtitle undo, even when it completed a filtered pass.
+            out << (!action ? 0 : action->mark ? 2 : 1) << '\n';
+            if (action) {
+                out << action->filter << ' ';
+                if (action->mark) writeMark(*action->mark);
+                else {
+                    out << action->id << ' ' << action->hadPrevious << ' ' << bool(action->previous) << '\n';
+                    if (action->previous) put(out,*action->previous);
+                }
+            }
         };
         if (!savedSrt.empty() || !diskSrt.empty()) {
             auto baseline = initial;
@@ -260,7 +273,7 @@ void StudioReview::Persist() {
             auto pending = marks;
             auto cursor = last;
             try {
-                studio::review::project_srt(savedSrt,diskSrt,baseline,approved,pending,cursor);
+                studio::review::project_srt(savedSrt,diskSrt,baseline,approved,pending,cursor,action);
             }
             catch (std::runtime_error const&) {
                 notice = "SRT 行无法安全对应，旧进度已保留。请另存为 ASS 以保存当前进度。";
@@ -276,15 +289,17 @@ void StudioReview::Persist() {
                 auto const& [before,after] = pair;
                 if (auto i = baseline.find(id); i != baseline.end())
                     i->second = normalized_line(i->second,before,after);
-                if (auto i = approved.find(id); i != approved.end() && i->second == before)
-                    i->second = after;
+                if (auto i = approved.find(id); i != approved.end() && i->second)
+                    i->second = normalized_line(*i->second,before,after);
+                if (action && action->id == id && action->previous)
+                    action->previous = normalized_line(*action->previous,before,after);
             }
             emit(baseline,approved,marks,last);
         }
         else emit(initial,checked,marks,last);
 
         auto body = out.str();
-        auto data = "MochiReview/2 " + digest(body) + "\n" + body;
+        auto data = "MochiReview/3 " + digest(body) + "\n" + body;
         require(data.size() <= limit && out.good());
         write_atomic(file,data);
         revision = digest(data);
@@ -336,7 +351,8 @@ bool StudioReview::ReadRecord(std::string const& data) {
     auto body = data.substr(end + 1);
     auto checksum = digest(body);
     bool legacy = data.substr(0,end) == "MochiReview/1 " + checksum;
-    require(legacy || data.substr(0,end) == "MochiReview/2 " + checksum);
+    bool parts = data.substr(0,end) == "MochiReview/3 " + checksum;
+    require(legacy || parts || data.substr(0,end) == "MochiReview/2 " + checksum);
     std::istringstream in(body);
     std::string path, hash;
     size_t count;
@@ -402,27 +418,60 @@ bool StudioReview::ReadRecord(std::string const& data) {
         if (has) value = line();
         require((!value || value->id == id) && done.emplace(id,std::move(value)).second);
     }
-    for (size_t n = size(); n; --n) {
+    auto readMark = [&] {
         Item m;
         bool has;
         require(bool(in >> m.id >> m.time >> m.serial >> std::quoted(m.label) >> has));
-        require(m.time >= 0 && m.time <= 36000000 && m.serial > latest && m.serial < 1000000000);
-        latest = m.serial;
+        require(m.time >= 0 && m.time <= 36000000 && m.serial > 0 && m.serial < 1000000000);
         m.id = remap(m.id);
         if (has) m.before = line();
         require(!m.before || m.before->id == m.id);
+        return m;
+    };
+    for (size_t n = size(); n; --n) {
+        auto m = readMark();
+        require(m.serial > latest);
+        latest = m.serial;
         pending.push_back(std::move(m));
     }
     int id, number;
     require(bool(in >> id >> number));
     int restoredScope = 0;
-    if (!legacy) require(bool(in >> restoredScope) && restoredScope >= 0 && restoredScope <= 5);
+    if (!legacy)
+        require(bool(in >> restoredScope) && restoredScope >= 0 && restoredScope <= (parts ? 10 : 5));
+    std::optional<Approval> action;
+    if (parts) {
+        int type;
+        require(bool(in >> type) && type >= 0 && type <= 2);
+        if (type) {
+            auto& a = action.emplace();
+            require(bool(in >> a.filter) && a.filter >= 0 && a.filter <= 10);
+            if (type == 2) {
+                a.mark = readMark();
+                a.id = a.mark->id;
+                require(std::none_of(pending.begin(),pending.end(),[&](auto const& m){
+                    return m.serial == a.mark->serial;
+                }));
+                latest = std::max(latest,a.mark->serial);
+            }
+            else {
+                bool has;
+                require(bool(in >> a.id >> a.hadPrevious >> has) && a.id != 0 && (!has || a.hadPrevious));
+                a.id = remap(a.id);
+                if (has) {
+                    a.previous = line();
+                    require(a.previous->id == a.id);
+                }
+            }
+        }
+    }
     in >> std::ws;
     require(in.eof());
     // Install only after the entire file has passed validation.
     initial.swap(original);
     checked.swap(done);
     marks.swap(pending);
+    undo.swap(action);
     serial = latest;
     scope = restoredScope;
     if (id || number) last = std::make_pair(remap(id),number);

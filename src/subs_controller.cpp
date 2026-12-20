@@ -23,6 +23,7 @@
 #include "ass_style.h"
 #include "compat.h"
 #include "command/command.h"
+#include "command/studio_reference.h"
 #include "format.h"
 #include "frame_main.h"
 #include "include/aegisub/context.h"
@@ -199,6 +200,8 @@ ProjectProperties SubsController::Load(agi::fs::path const& filename, const char
 }
 
 void SubsController::Save(agi::fs::path const& filename, const char *encoding) {
+	if (IsStudioReference(context, filename))
+		throw agi::InvalidInputException("目标文件是当前只读参考稿，请换个文件名或先关闭双稿对照。");
 	const SubtitleFormat *writer = SubtitleFormat::GetWriter(filename);
 	if (!writer)
 		throw agi::InvalidInputException("Unknown file type.");

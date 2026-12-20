@@ -3,6 +3,13 @@
 #include "ass_file.h"
 #ifdef TEST_REGRESS
 #include "base_grid.h"
+#include "command/studio_qc.h"
+#include "command/studio_reference.h"
+#include <wx/checklst.h>
+#include <wx/listbox.h>
+#include <wx/modalhook.h>
+#include <wx/slider.h>
+#include <libaegisub/audio/provider.h>
 #endif
 #include "ass_dialogue.h"
 #include "selection_controller.h"
@@ -48,6 +55,11 @@ template<class F> void guarded(F f) {
 }
 #ifdef TEST_REGRESS
 #include "beta_checks.h"
+#include "parts_checks.h"
+#include "audio3_checks.h"
+#include "qc3_checks.h"
+template<class T> T* bytype(wxWindow *top);
+#include "tools_checks.h"
 #include "video_checks.h"
 #endif
 void redirected_migrations() {
@@ -80,6 +92,8 @@ void redirected_migrations() {
                 check(!count && hk->Scan("Default",slash,false)=="subtitle/find","occupied default key preserved");
             if (name=="context")
                 check(!count && hk->Scan("Audio",slash,false)=="audio/play/line","occupied audio key preserved");
+            if (name=="context") check(!hk->GetHotkeyMap().count("studio/audio/breath") &&
+                hk->Scan("Audio","Ctrl-Alt-O",false)=="audio/play/line","new bindings respect existing audio shortcuts");
             if (name=="custom")
                 check(count==1 && hk->Scan("Default","Ctrl-Alt-Y",false)==command &&
                     hk->Scan("Default",slash,false).empty(),"custom binding preferred");
@@ -211,6 +225,10 @@ struct Fixture {
         RunStudioChecks(c,log);
         RunStudioTextChecks(c,log);
         beta_checks(c);
+        parts_checks(c);
+        audio3_checks(c);
+        qc3_checks(c);
+        tools_checks(c);
         if (agi::fs::Exists(c->path->Decode("?user/旧书店.mp4"))) video_checks(c);
 #endif
         check(c->ass->Events.size()==1 && !c->subsController->IsModified(),"isolated blank document");
@@ -262,7 +280,7 @@ struct Fixture {
           case 2:
             window();
             total=count();
-            check(total>=23,"all 23 native functions fit in shortcuts listing");
+            check(total>=59,"new native commands fit in shortcut listing");
             search->SetValue(wxString::FromUTF8("句尾"));
             break;
           case 3: {
