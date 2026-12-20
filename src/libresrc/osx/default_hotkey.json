@@ -1,5 +1,12 @@
 {
     "Default" : {
+        "grid/line/prev/style" : ["Ctrl-Alt-Up"],
+        "grid/line/next/style" : ["Ctrl-Alt-Down"],
+        "grid/line/prev/style/play" : ["Ctrl-Alt-Left"],
+        "grid/line/next/style/play" : ["Ctrl-Alt-Right"],
+        "grid/line/next/play" : ["Ctrl-Alt-Enter"],
+        "edit/line/split/smart" : ["Ctrl-Shift-K"],
+        "edit/line/split/smart_video" : ["Ctrl-Alt-K"],
         "app/minimize" : [
             "Ctrl-M"
         ],

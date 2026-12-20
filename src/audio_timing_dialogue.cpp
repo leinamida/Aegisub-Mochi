@@ -39,6 +39,7 @@
 #include "selection_controller.h"
 #include "utils.h"
 
+#include <algorithm>
 #include <list>
 
 #include <libaegisub/ass/time.h>
@@ -326,7 +327,7 @@ class AudioTimingControllerDialogue final : public AudioTimingController, privat
 	/// The owning project context
 	agi::Context *context;
 
-	/// The time which was clicked on for alt-dragging mode, or INT_MIN if not in alt-draging mode
+	/// Last Alt-drag anchor. Only OnMarkerDrag can opt into relative movement.
 	int clicked_ms = INT_MIN;
 
 	/// Autocommit option
@@ -366,13 +367,14 @@ class AudioTimingControllerDialogue final : public AudioTimingController, privat
 	/// @brief Set the position of markers and announce the change to the world
 	/// @param upd_markers Markers to move
 	/// @param ms New position of the markers
-	void SetMarkers(std::vector<AudioMarker*> const& upd_markers, int ms, int snap_range);
+	/// @param moving_entire_selection Apply a relative shift only during an Alt-drag
+	void SetMarkers(std::vector<AudioMarker*> const& upd_markers, int ms, int snap_range, bool moving_entire_selection = false);
 
 	/// Try to snap all of the active markers to any inactive markers
 	/// @param snap_range Maximum distance to snap in milliseconds
 	/// @param active     Markers which should be snapped
 	/// @return The distance the markers were shifted by
-	int SnapMarkers(int snap_range, std::vector<AudioMarker*> const& markers) const;
+	int SnapMarkers(int snap_range, std::vector<AudioMarker*> const& markers, bool moving_entire_selection) const;
 
 	/// Commit all pending changes to the file
 	/// @param user_triggered Is this a user-initiated commit or an autocommit
@@ -645,7 +647,7 @@ std::vector<AudioMarker*> AudioTimingControllerDialogue::OnRightClick(int ms, bo
 
 void AudioTimingControllerDialogue::OnMarkerDrag(std::vector<AudioMarker*> const& markers, int new_position, int snap_range)
 {
-	SetMarkers(markers, new_position, snap_range);
+	SetMarkers(markers, new_position, snap_range, clicked_ms != INT_MIN);
 }
 
 void AudioTimingControllerDialogue::UpdateSelection()
@@ -654,11 +656,11 @@ void AudioTimingControllerDialogue::UpdateSelection()
 	AnnounceUpdatedStyleRanges();
 }
 
-void AudioTimingControllerDialogue::SetMarkers(std::vector<AudioMarker*> const& upd_markers, int ms, int snap_range)
+void AudioTimingControllerDialogue::SetMarkers(std::vector<AudioMarker*> const& upd_markers, int ms, int snap_range, bool moving_entire_selection)
 {
 	if (upd_markers.empty()) return;
 
-	int shift = clicked_ms != INT_MIN ? ms - clicked_ms : 0;
+	int shift = moving_entire_selection ? ms - clicked_ms : 0;
 	if (shift) clicked_ms = ms;
 
 	// Since we're moving markers, the sorted list of markers will need to be
@@ -679,19 +681,20 @@ void AudioTimingControllerDialogue::SetMarkers(std::vector<AudioMarker*> const& 
 		}
 	}
 
-	auto begin = boost::lower_bound(markers, min_ms, marker_ptr_cmp());
-	auto end = upper_bound(begin, markers.end(), max_ms, marker_ptr_cmp());
+	// Include the final snap destination when sorting coincident markers.
+	auto begin = boost::lower_bound(markers, min_ms - snap_range, marker_ptr_cmp());
+	auto end = upper_bound(begin, markers.end(), max_ms + snap_range, marker_ptr_cmp());
 
 	// Update the markers
 	for (auto upd_marker : upd_markers)
 	{
 		auto marker = static_cast<DialogueTimingMarker*>(upd_marker);
-		marker->SetPosition(clicked_ms != INT_MIN ? *marker + shift : ms);
+		marker->SetPosition(moving_entire_selection ? *marker + shift : ms);
 		modified_lines.insert(marker->GetLine());
 	}
 
-	int snap = SnapMarkers(snap_range, upd_markers);
-	if (clicked_ms != INT_MIN)
+	int snap = SnapMarkers(snap_range, upd_markers, moving_entire_selection);
+	if (moving_entire_selection)
 		clicked_ms += snap;
 
 	// Resort the range
@@ -827,7 +830,7 @@ std::vector<AudioMarker*> AudioTimingControllerDialogue::GetRightMarkers()
 	return ret;
 }
 
-int AudioTimingControllerDialogue::SnapMarkers(int snap_range, std::vector<AudioMarker*> const& active) const
+int AudioTimingControllerDialogue::SnapMarkers(int snap_range, std::vector<AudioMarker*> const& active, bool moving_entire_selection) const
 {
 	if (snap_range <= 0 || active.empty()) return 0;
 
@@ -858,7 +861,6 @@ int AudioTimingControllerDialogue::SnapMarkers(int snap_range, std::vector<Audio
 		inactive_markers.push_back(*m);
 	};
 
-	bool moving_entire_selection = clicked_ms != INT_MIN;
 	for (auto const& line : inactive_lines)
 	{
 		// If we're alt-dragging the entire selection, there can't be any
@@ -879,6 +881,10 @@ int AudioTimingControllerDialogue::SnapMarkers(int snap_range, std::vector<Audio
 		add_inactive(active_line.GetLeftMarker(), true);
 		add_inactive(active_line.GetRightMarker(), true);
 	}
+
+	// Script order and time order can differ, especially on overlapping lines.
+	// The lower_bound and early exit below both require ordered candidates.
+	std::sort(inactive_markers.begin(), inactive_markers.end());
 
 	int snap_distance = INT_MAX;
 	auto check = [&](int marker, int pos)

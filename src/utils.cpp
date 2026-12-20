@@ -229,6 +229,7 @@ void SetFloatOnParent(wxWindow *) { }
 namespace osx { namespace ime {
 	void inject(wxStyledTextCtrl *) { }
 	void invalidate(wxStyledTextCtrl *) { }
+	bool is_preedit(wxStyledTextCtrl *) { return false; }
 	bool process_key_event(wxStyledTextCtrl *, wxKeyEvent&) { return false; }
 } }
 #endif

@@ -439,10 +439,6 @@ void SubsEditBox::OnKeyDown(wxKeyEvent &event) {
 		hotkey::check("Subtitle Edit Box", c, event);
 }
 
-#if defined(__WXOSX_COCOA__) && defined(WITH_INTERNAL_WXWIDGETS)
-namespace osx::ime { bool is_preedit(wxStyledTextCtrl *ctrl); }
-#endif
-
 void SubsEditBox::OnChange(wxStyledTextEvent &event) {
 #if defined(__WXOSX_COCOA__) && defined(WITH_INTERNAL_WXWIDGETS)
 	// Don't copy tentative pinyin into the grid, other selected lines,

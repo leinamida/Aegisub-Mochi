@@ -42,6 +42,7 @@ public:
 	int GetInsertionPoint() const { return insertion_point; }
 
 	void SetControl(wxStyledTextCtrl *ctrl);
+	wxStyledTextCtrl *GetControl() const { return ctrl; }
 	~TextSelectionController();
 
 	DEFINE_SIGNAL_ADDERS(AnnounceSelectionChanged, AddSelectionListener)

@@ -30,15 +30,21 @@
 // Aegisub Project http://www.aegisub.org/
 
 #include "command.h"
+#include "smart_split.h"
 
 #include "../ass_dialogue.h"
 #include "../ass_file.h"
 #include "../ass_karaoke.h"
 #include "../ass_style.h"
+#include "../async_video_provider.h"
+#include "../audio_controller.h"
+#include "../audio_karaoke.h"
+#include "../audio_timing.h"
 #include "../compat.h"
 #include "../dialog_search_replace.h"
 #include "../dialogs.h"
 #include "../format.h"
+#include "../frame_main.h"
 #include "../include/aegisub/context.h"
 #include "../initial_line_state.h"
 #include "../libresrc/libresrc.h"
@@ -47,6 +53,7 @@
 #include "../selection_controller.h"
 #include "../subs_controller.h"
 #include "../text_selection_controller.h"
+#include "../time_range.h"
 #include "../utils.h"
 #include "../video_controller.h"
 
@@ -68,6 +75,7 @@
 
 #include <wx/clipbrd.h>
 #include <wx/fontdlg.h>
+#include <wx/stc/stc.h>
 #include <wx/textentry.h>
 
 namespace {
@@ -1109,6 +1117,79 @@ void split_lines(agi::Context *c, Func&& set_time) {
 	c->ass->Commit(_("split"), AssFile::COMMIT_DIAG_ADDREM | AssFile::COMMIT_DIAG_FULL);
 }
 
+void smart_split_line(agi::Context *c, bool at_frame) {
+	auto fail = [c](const char *reason) {
+		c->frame->StatusTimeout(wxString::FromUTF8("未拆句 · ") + wxString::FromUTF8(reason), 5000);
+	};
+	auto *line = c->selectionController->GetActiveLine();
+	auto const& selection = c->selectionController->GetSelectedSet();
+	if (!line || selection.size() != 1 || !selection.count(line) || line->Comment)
+		return fail("请只选一行非注释字幕");
+	if (c->karaoke && c->karaoke->IsEnabled()) return fail("请先退出卡拉 OK 模式");
+	auto *editor = c->textSelectionController->GetControl();
+	if (!editor || editor->GetReadOnly()) return fail("请先激活字幕编辑框");
+	if (osx::ime::is_preedit(editor)) return fail("请先完成输入法选词");
+	// A queued STC update may not yet have reached TextSelectionController.
+	auto raw = editor->GetTextRaw();
+	if (!raw.data() || std::string_view(raw.data(), raw.length()) != line->Text.get())
+		return fail("请等待编辑框与字幕内容同步");
+	if (editor->GetSelectionStart() != editor->GetSelectionEnd())
+		return fail("请取消文字选区，将光标放在切点");
+	auto *timing = c->audioController->GetTimingController();
+	if (timing && !OPT_GET("Audio/Auto/Commit")->GetBool()) {
+		auto pending = timing->GetActiveLineRange();
+		if (agi::Time(pending.begin()) != line->Start || agi::Time(pending.end()) != line->End)
+			return fail("请先提交或复原当前行的手动打轴修改");
+	}
+	auto const& effect = line->Effect.get();
+	if (boost::istarts_with(effect, "scroll") || boost::istarts_with(effect, "banner") ||
+	    boost::istarts_with(effect, "karaoke"))
+		return fail("该行使用了时序特效，请手动拆句");
+
+	studio::split::Plan plan;
+	auto video = c->project->VideoProvider();
+	std::optional<int> frame;
+	if (at_frame) frame = c->videoController->GetFrameN();
+	if (auto error = studio::split::Prepare(line->Text.get(), editor->GetCurrentPos(),
+	        line->Start, line->End, c->project->Timecodes(), video ? video->GetFrameCount() : 0,
+	        frame, plan))
+		return fail(error);
+
+	// Copy all line-level fields with a fresh ID. Commit the insertion and
+	// both changes together, before switching the undo snapshot's selection.
+	auto second = std::make_unique<AssDialogue>(*line);
+	second->Text = plan.second;
+	second->Start = plan.boundary;
+	c->videoController->Stop();
+	line->Text = plan.first;
+	line->End = plan.boundary;
+	c->ass->Events.insert(std::next(c->ass->iterator_to(*line)), *second);
+	auto next = second.release();
+	c->ass->Commit(wxString::FromUTF8("智能拆句"), AssFile::COMMIT_DIAG_ADDREM | AssFile::COMMIT_DIAG_FULL);
+	c->selectionController->SetSelectionAndActive({next}, next);
+	c->textSelectionController->SetInsertionPoint(plan.caret);
+	c->textSelectionController->SetSelection(plan.caret, plan.caret);
+	editor->SetFocus();
+	c->frame->StatusTimeout(wxString::FromUTF8(at_frame ? "按视频帧拆句 · " : "按可见字数拆句 · ") +
+	                        to_wx(next->Start.GetAssFormatted()), 3000);
+}
+
+struct edit_line_split_smart final : public validate_sel_nonempty {
+	CMD_NAME("edit/line/split/smart")
+	wxString StrMenu(const agi::Context *) const override { return wxString::FromUTF8("智能拆句（按可见字数）"); }
+	wxString StrDisplay(const agi::Context *c) const override { return StrMenu(c); }
+	wxString StrHelp() const override { return wxString::FromUTF8("在光标处拆句，保留静态标签并按可见字数分配时长"); }
+	void operator()(agi::Context *c) override { smart_split_line(c, false); }
+};
+
+struct edit_line_split_smart_video final : public validate_video_and_sel_nonempty {
+	CMD_NAME("edit/line/split/smart_video")
+	wxString StrMenu(const agi::Context *) const override { return wxString::FromUTF8("智能拆句（按当前视频帧）"); }
+	wxString StrDisplay(const agi::Context *c) const override { return StrMenu(c); }
+	wxString StrHelp() const override { return wxString::FromUTF8("在光标处拆句并保留静态标签，当前帧为前句最后一帧"); }
+	void operator()(agi::Context *c) override { smart_split_line(c, true); }
+};
+
 struct edit_line_split_estimate final : public validate_video_and_sel_nonempty {
 	CMD_NAME("edit/line/split/estimate")
 	STR_MENU("Split at cursor (estimate times)")
@@ -1289,6 +1370,8 @@ namespace cmd {
 		reg(std::make_unique<edit_line_paste_over>());
 		reg(std::make_unique<edit_line_recombine>());
 		reg(std::make_unique<edit_line_split_by_karaoke>());
+		reg(std::make_unique<edit_line_split_smart>());
+		reg(std::make_unique<edit_line_split_smart_video>());
 		reg(std::make_unique<edit_line_split_estimate>());
 		reg(std::make_unique<edit_line_split_preserve>());
 		reg(std::make_unique<edit_line_split_video>());

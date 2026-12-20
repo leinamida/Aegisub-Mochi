@@ -131,6 +131,8 @@ namespace ime {
 	void inject(wxStyledTextCtrl *ctrl);
 	/// Invalidate any pending text from the IME
 	void invalidate(wxStyledTextCtrl *ctrl);
+	/// True while the editor holds tentative text, including during IME rollback.
+	bool is_preedit(wxStyledTextCtrl *ctrl);
 	/// Give the IME a chance to process a key event and return whether it did
 	bool process_key_event(wxStyledTextCtrl *ctrl, wxKeyEvent &);
 }

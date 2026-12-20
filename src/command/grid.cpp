@@ -34,13 +34,23 @@
 #include "../ass_dialogue.h"
 #include "../ass_file.h"
 #include "../audio_controller.h"
+#include "../audio_karaoke.h"
 #include "../audio_timing.h"
 #include "../frame_main.h"
 #include "../include/aegisub/context.h"
 #include "../libresrc/libresrc.h"
 #include "../options.h"
+#include "../project.h"
 #include "../selection_controller.h"
+#include "../text_selection_controller.h"
+#include "../time_range.h"
+#include "../utils.h"
+#include "../video_controller.h"
 
+#include <libaegisub/audio/provider.h>
+#include <algorithm>
+#include <cstdint>
+#include <wx/stc/stc.h>
 
 namespace {
 	using cmd::Command;
@@ -92,6 +102,102 @@ struct grid_line_prev final : public Command {
 
 	void operator()(agi::Context *c) override {
 		c->selectionController->PrevLine();
+	}
+};
+
+enum class ReviewStep { PreviousStyle, NextStyle, Next };
+
+// Walk the displayed script order, even when rows are not sorted by time.
+// Look up the destination before touching the selection or the audio player.
+AssDialogue *review_target(AssFile &file, AssDialogue &current, ReviewStep step) {
+	auto it = file.iterator_to(current);
+	if (it == file.Events.end()) return nullptr;
+	for (;;) {
+		if (step == ReviewStep::PreviousStyle) {
+			if (it == file.Events.begin()) return nullptr;
+			--it;
+		}
+		else if (++it == file.Events.end()) return nullptr;
+
+		if (!it->Comment && (step == ReviewStep::Next || it->Style == current.Style))
+			return &*it;
+	}
+}
+
+struct grid_line_review final : public Command {
+	const char *id;
+	const char *label;
+	const char *help;
+	ReviewStep step;
+	bool preview;
+
+	grid_line_review(const char *id, const char *label, const char *help, ReviewStep step, bool preview)
+	: id(id), label(label), help(help), step(step), preview(preview) { }
+
+	CMD_NAME(id)
+	wxString StrMenu(const agi::Context *) const override { return wxString::FromUTF8(label); }
+	wxString StrDisplay(const agi::Context *c) const override { return StrMenu(c); }
+	wxString StrHelp() const override { return wxString::FromUTF8(help); }
+
+	void operator()(agi::Context *c) override {
+		auto *current = c->selectionController->GetActiveLine();
+		if (!current) return;
+
+		auto *editor = c->textSelectionController->GetControl();
+		if (editor && osx::ime::is_preedit(editor)) {
+			c->frame->StatusTimeout(wxString::FromUTF8("请先确认或取消正在输入的文字"), 2200);
+			return;
+		}
+		auto *target = review_target(*c->ass, *current, step);
+		if (!target) {
+			const char *message = step == ReviewStep::PreviousStyle ? "前面没有同样式字幕了"
+				: step == ReviewStep::NextStyle ? "后面没有同样式字幕了" : "已到最后一句";
+			c->frame->StatusTimeout(wxString::FromUTF8(message), 1800);
+			return;
+		}
+
+		// A line change resets pending manual edits. Never commit from a review
+		// command. Untimed rows can inherit the previous line's markers.
+		auto *timing = c->audioController->GetTimingController();
+		if (timing && !OPT_GET("Audio/Auto/Commit")->GetBool()) {
+			// In manual karaoke mode the range alone cannot reveal pending
+			// syllable edits. Changing lines would silently discard those.
+			if (c->karaoke && c->karaoke->IsEnabled()) {
+				c->frame->StatusTimeout(wxString::FromUTF8("请先完成音节编辑并退出手动卡拉 OK 模式"), 3500);
+				return;
+			}
+			auto pending = timing->GetActiveLineRange();
+			// Drag markers retain millisecond precision after Commit().
+			if (current->End > current->Start &&
+			    (agi::Time(pending.begin()) != current->Start || agi::Time(pending.end()) != current->End)) {
+				c->frame->StatusTimeout(wxString::FromUTF8("请先提交或复原当前行的手动打轴修改"), 3500);
+				return;
+			}
+		}
+
+		bool keep_focus = editor && editor->HasFocus();
+		c->selectionController->SetSelectionAndActive({target}, target);
+		if (keep_focus && !editor->HasFocus()) editor->SetFocus();
+		if (!preview) return;
+
+		auto *audio = c->project->AudioProvider();
+		if (!audio || audio->GetSampleRate() <= 0) {
+			c->frame->StatusTimeout(wxString::FromUTF8("已切换字幕，未加载音频"), 1600);
+			return;
+		}
+		c->videoController->Stop();
+		// Play the destination's stored range, never stale markers from an
+		// untimed row or the first syllable of a karaoke line.
+		int rate = audio->GetSampleRate();
+		auto duration = (audio->GetNumSamples() * 1000 + rate - 1) / rate;
+		int start = std::max<int>(target->Start, 0);
+		int end = static_cast<int>(std::min<int64_t>(target->End, duration));
+		if (start >= end) {
+			if (c->audioController->IsPlaying()) c->audioController->Stop();
+			c->frame->StatusTimeout(wxString::FromUTF8("已切换字幕，此行没有可试听的时间段"), 2000);
+			return;
+		}
+		c->audioController->PlayRange(TimeRange(start, end));
 	}
 };
 
@@ -404,6 +510,16 @@ namespace cmd {
 		reg(std::make_unique<grid_line_next>());
 		reg(std::make_unique<grid_line_next_create>());
 		reg(std::make_unique<grid_line_prev>());
+		reg(std::make_unique<grid_line_review>("grid/line/next/style", "同样式下一句",
+			"按表格顺序跳到下一条同样式字幕，跳过注释，到末尾停止", ReviewStep::NextStyle, false));
+		reg(std::make_unique<grid_line_review>("grid/line/prev/style", "同样式上一句",
+			"按表格顺序跳到上一条同样式字幕，跳过注释，到开头停止", ReviewStep::PreviousStyle, false));
+		reg(std::make_unique<grid_line_review>("grid/line/next/play", "下一句并试听",
+			"跳到下一条非注释字幕并播放该句音频，末尾不新增行", ReviewStep::Next, true));
+		reg(std::make_unique<grid_line_review>("grid/line/next/style/play", "同样式下一句并试听",
+			"跳到下一条同样式字幕并播放该句音频，跳过注释", ReviewStep::NextStyle, true));
+		reg(std::make_unique<grid_line_review>("grid/line/prev/style/play", "同样式上一句并试听",
+			"跳到上一条同样式字幕并播放该句音频，跳过注释", ReviewStep::PreviousStyle, true));
 		reg(std::make_unique<grid_sort_actor>());
 		reg(std::make_unique<grid_sort_effect>());
 		reg(std::make_unique<grid_sort_end>());

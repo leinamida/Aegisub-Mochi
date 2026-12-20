@@ -4,6 +4,7 @@
         { "submenu" : "main/edit",     "tlcontext": "Menu bar", "text" : "&Edit" },
         { "submenu" : "main/view",     "tlcontext": "Menu bar", "text" : "Vie&w" },
         { "submenu" : "main/subtitle", "tlcontext": "Menu bar", "text" : "&Subtitle" },
+        { "submenu" : "main/proofread", "text" : "校对" },
         { "submenu" : "main/timing",   "tlcontext": "Menu bar", "text" : "&Timing" },
         { "submenu" : "main/video",    "tlcontext": "Menu bar", "text" : "&Video" },
         { "submenu" : "main/audio",    "tlcontext": "Menu bar", "text" : "&Audio" },
@@ -65,6 +66,19 @@
         { "submenu" : "main/subtitle/sort selected lines", "text" : "Sort Selected Lines" },
         { "command" : "grid/swap" },
         { "command" : "tool/line/select" }
+    ],
+    "main/proofread" : [
+        { "command" : "grid/line/prev/style" },
+        { "command" : "grid/line/next/style" },
+        {},
+        { "command" : "grid/line/prev/style/play" },
+        { "command" : "grid/line/next/style/play" },
+        { "command" : "grid/line/next/play" },
+        {},
+        { "command" : "edit/line/split/smart" },
+        { "command" : "edit/line/split/smart_video" },
+        {},
+        { "command" : "video/opt/autoscroll" }
     ],
     "main/window" : [
         { "command" : "app/minimize" },
