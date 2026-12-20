@@ -44,6 +44,7 @@ void video_checks(agi::Context *c) {
         int shown = 0;
         bool accept = false, remember = false;
         int Enter(wxDialog *d) override {
+            if (d->GetTitle()==to_wx("智能气口吸附")) return wxID_CANCEL;
             wxCheckBox *box = nullptr;
             int sizeFields = 0, ignored = 0, colors = 0;
             for (auto *child : d->GetChildren()) {
@@ -141,5 +142,34 @@ void video_checks(agi::Context *c) {
           "reopened named project retains custom resolution, explicit Matrix=None and dialogue");
     fresh();
     check(blank() && !project.VideoProvider() && !project.AudioProvider(), "video tests leave an empty project");
+    auto script=dir/"explicit.srt";
+    std::ofstream(script)<<"1\n00:00:01,001 --> 00:00:01,450\nABCDEFGHIJKL\n\n";
+    OPT_SET("Video/No LayoutRes in Script")->SetInt(0);
+    OPT_SET("Video/No YCbCr Matrix in Script")->SetInt(0);
+    OPT_SET("Video/Open Audio")->SetBool(true);
+    OPT_SET("App/Auto/Load Linked Files")->SetInt(1);
+    project.LoadList({script,movie});
+    check(subs.Filename()==script && project.VideoProvider() && project.VideoName()==movie &&
+          project.AudioProvider() && project.AudioName()==movie && project.Timecodes().IsLoaded(),
+          "explicit video and sound survive SRT empty linked media");
+    auto *ed=c->textSelectionController->GetControl();
+    ed->SetSelection(1,1);
+    cmd::call("studio/joint/split",c);
+    auto correct=[&]{
+        if (file.Events.size()!=2) return false;
+        auto& a=file.Events.front(); auto& b=file.Events.back();
+        int split=a.End.GetMilliseconds();
+        auto& fps=project.Timecodes();
+        return a.Start.GetMilliseconds()==1001 && b.End.GetMilliseconds()==1450 &&
+            b.Start.GetMilliseconds()==split && a.Text.get()=="A" && b.Text.get()=="BCDEFGHIJKL" &&
+            studio::qc::display(1001,split,fps,300).count()>0 &&
+            studio::qc::display(split,1450,fps,300).count()>0;
+    };
+    check(correct(),"SRT split at first letter keeps both halves visible at 25 fps");
+    subs.Save(script);
+    project.LoadSubtitles(script,"UTF-8",false);
+    check(correct(),"saved SRT split remains visible at millisecond precision");
+    project.CloseAudio();
+    fresh();
     log << "NATIVE VIDEO MATCH PASS" << std::endl;
 }

@@ -183,10 +183,12 @@ void SubtitleFormat::StripComments(AssFile &file) {
 /// @brief Split and merge lines so there are no overlapping lines
 ///
 /// Algorithm described at http://devel.aegisub.org/wiki/Technical/SplitMerge
-void SubtitleFormat::RecombineOverlaps(AssFile &file) {
+template<typename Timestamp>
+static void recombine_overlaps(AssFile &file, Timestamp time) {
+	if (file.Events.empty()) return;
 	auto cur = file.Events.begin();
 	for (auto next = std::next(cur); next != file.Events.end(); cur = std::prev(next)) {
-		if (next == file.Events.begin() || cur->End <= next->Start) {
+		if (next == file.Events.begin() || time(cur->End) <= time(next->Start)) {
 			++next;
 			continue;
 		}
@@ -197,12 +199,12 @@ void SubtitleFormat::RecombineOverlaps(AssFile &file) {
 
 		auto insert_line = [&](AssDialogue *newdlg) {
 			file.Events.insert(std::find_if(next, file.Events.end(), [&](AssDialogue const& pos) {
-				return pos.Start >= newdlg->Start;
+				return time(pos.Start) >= time(newdlg->Start);
 			}), *newdlg);
 		};
 
 		//Is there an A part before the overlap?
-		if (curdlg->Start > prevdlg->Start) {
+		if (time(curdlg->Start) > time(prevdlg->Start)) {
 			// Produce new entry with correct values
 			auto newdlg = new AssDialogue(*prevdlg);
 			newdlg->Start = prevdlg->Start;
@@ -215,14 +217,14 @@ void SubtitleFormat::RecombineOverlaps(AssFile &file) {
 		{
 			auto newdlg = new AssDialogue(*prevdlg);
 			newdlg->Start = curdlg->Start;
-			newdlg->End = (prevdlg->End < curdlg->End) ? prevdlg->End : curdlg->End;
+			newdlg->End = (time(prevdlg->End) < time(curdlg->End)) ? prevdlg->End : curdlg->End;
 			// Put an ASS format hard linewrap between lines
 			newdlg->Text = curdlg->Text.get() + "\\N" + prevdlg->Text.get();
 			insert_line(newdlg);
 		}
 
 		// Is there an A part after the overlap?
-		if (prevdlg->End > curdlg->End) {
+		if (time(prevdlg->End) > time(curdlg->End)) {
 			// Produce new entry with correct values
 			auto newdlg = new AssDialogue(*prevdlg);
 			newdlg->Start = curdlg->End;
@@ -232,7 +234,7 @@ void SubtitleFormat::RecombineOverlaps(AssFile &file) {
 		}
 
 		// Is there a B part after the overlap?
-		if (curdlg->End > prevdlg->End) {
+		if (time(curdlg->End) > time(prevdlg->End)) {
 			// Produce new entry with correct values
 			auto newdlg = new AssDialogue(*prevdlg);
 			newdlg->Start = prevdlg->End;
@@ -244,20 +246,43 @@ void SubtitleFormat::RecombineOverlaps(AssFile &file) {
 }
 
 /// @brief Merge identical lines that follow each other
-void SubtitleFormat::MergeIdentical(AssFile &file) {
+template<typename Timestamp>
+static void merge_identical(AssFile &file, Timestamp time) {
+	if (file.Events.empty()) return;
+	auto earlier = [time](agi::Time a, agi::Time b) { return time(a) < time(b); };
 	auto next = file.Events.begin();
 	auto cur = next++;
 
 	for (; next != file.Events.end(); cur = next++) {
-		if (cur->End == next->Start && cur->Text == next->Text) {
+		if (time(cur->End) == time(next->Start) && cur->Text == next->Text) {
 			// Merge timing
-			next->Start = std::min(next->Start, cur->Start);
-			next->End = std::max(next->End, cur->End);
+			next->Start = std::min(next->Start, cur->Start, earlier);
+			next->End = std::max(next->End, cur->End, earlier);
 
 			// Remove duplicate line
 			delete &*cur;
 		}
 	}
+}
+
+void SubtitleFormat::RecombineOverlaps(AssFile &file) {
+	recombine_overlaps(file, [](agi::Time t) { return int(t); });
+}
+
+void SubtitleFormat::MergeIdentical(AssFile &file) {
+	merge_identical(file, [](agi::Time t) { return int(t); });
+}
+
+// Use the same timeline precision for ordering, splitting, merging and
+// writing. The implicit conversion of agi::Time rounds to ASS centiseconds.
+void SRTSubtitleFormat::PrepareForWrite(AssFile &file) {
+	auto ms = [](agi::Time t) { return t.GetMilliseconds(); };
+	file.Sort([](AssDialogue const& a, AssDialogue const& b) {
+		return a.Start.GetMilliseconds() < b.Start.GetMilliseconds();
+	});
+	StripComments(file);
+	recombine_overlaps(file, ms);
+	merge_identical(file, ms);
 }
 
 void SubtitleFormat::LoadFormats() {

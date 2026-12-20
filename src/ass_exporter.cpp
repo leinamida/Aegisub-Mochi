@@ -33,6 +33,7 @@
 ///
 
 #include "ass_exporter.h"
+#include "command/studio_reference.h"
 
 #include "ass_export_filter.h"
 #include "ass_file.h"
@@ -81,6 +82,8 @@ std::vector<std::string> AssExporter::GetAllFilterNames() const {
 }
 
 void AssExporter::Export(agi::fs::path const& filename, const char *charset, wxWindow *export_dialog) {
+	if (IsStudioReference(c, filename))
+		throw agi::InvalidInputException("目标文件是当前只读参考稿，请换个文件名或先关闭双稿对照。");
 	AssFile subs(*c->ass);
 
 	for (auto filter : filters) {

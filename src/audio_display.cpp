@@ -53,6 +53,7 @@
 #include <algorithm>
 
 #include <wx/dcbuffer.h>
+#include <wx/dcmemory.h>
 #include <wx/dcgraph.h>
 #include <wx/mousestate.h>
 
@@ -955,6 +956,16 @@ void AudioDisplay::InvalidateLabels() {
 
 void AudioDisplay::UpdateLabelTip(wxPoint pos) {
 #if wxUSE_TOOLTIPS
+	// A motion event may arrive after label invalidation but before the next
+	// paint. Hit-test the new geometry even when the paint event is deferred.
+	if (labels_dirty && provider && controller->GetTimingController() &&
+	    GetClientRect().Contains(pos) && audio_height > 0 &&
+	    (!context->karaoke || !context->karaoke->IsEnabled())) {
+		wxBitmap pixel(1,1);
+		wxMemoryDC metrics(pixel);
+		metrics.SetFont(GetFont().Bold());
+		LayoutDialogueLabels(metrics, {TimeFromRelativeX(0), TimeFromRelativeX(GetClientSize().x)});
+	}
 	for (auto const& label : dialogue_labels) {
 		if (label.bounds.Contains(pos)) {
 			if (GetToolTipText() != label.full) SetToolTip(label.full);
@@ -1063,9 +1074,7 @@ void AudioDisplay::PaintLabels(wxDC &dc) {
 	// for the entire viewport, or neighbours will jump between lanes.
 	TimeRange visible(TimeFromRelativeX(0), TimeFromRelativeX(GetClientSize().x));
 	wxDCFontChanger fc(dc);
-	wxFont font = dc.GetFont();
-	font.SetWeight(wxFONTWEIGHT_BOLD);
-	fc.Set(font);
+	fc.Set(GetFont().Bold());
 	if (context->karaoke && context->karaoke->IsEnabled()) {
 		// Karaoke uses a strict syllable boundary, not dialogue captions.
 		std::vector<AudioLabelProvider::AudioLabel> labels;

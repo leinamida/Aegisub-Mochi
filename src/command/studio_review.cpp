@@ -15,6 +15,7 @@
 #include "../utils.h"
 #include "../video_controller.h"
 
+#include <libaegisub/fs.h>
 #include <algorithm>
 #include <set>
 #include <wx/button.h>
@@ -127,15 +128,17 @@ void StudioReview::Mark(int kind) {
     auto *audio = c->audioController.get();
     auto *video = c->videoController.get();
     bool byTime = c->project->VideoProvider() || audio->IsPlaying();
+    bool ms = agi::fs::HasExtension(c->subsController->Filename(),"srt");
+    auto time = [ms](agi::Time value) { return ms ? value.GetMilliseconds() : int(value); };
     int t = video->IsPlaying() ? video->TimeAtFrame(video->GetFrameN()) :
             audio->IsPlaying() ? audio->GetPlaybackPosition() :
             c->project->VideoProvider() ? video->TimeAtFrame(video->GetFrameN()) :
-            active ? int(active->Start) : 0;
+            active ? time(active->Start) : 0;
     t = std::max(0, t);
     auto *match = byTime ? nullptr : active;
     int rank = -1;
     if (byTime) for (auto &d : c->ass->Events) {
-        if (d.Comment || d.Start > t || d.End <= t) continue;
+        if (d.Comment || time(d.Start) > t || time(d.End) <= t) continue;
         int score = (&d == active ? 3 : active && d.Style == active->Style ? 2 : 1);
         if (kind == 3 && d.Text.get().find("\\pos(") != std::string::npos) score += 5;
         if (score > rank) { match = &d; rank = score; }

@@ -7,9 +7,9 @@ void audio3_checks(agi::Context *c) {
     auto path = c->path->Decode("?user") / "mochi-envelope.wav";
     check(!s.HasFilename() && !s.IsModified() && !p.AudioProvider() && !p.VideoProvider() &&
           file.Events.size()==1 && !agi::fs::Exists(path), "fresh profile for the audio timing tools");
-    {
+    auto noise = [&](auto const& dest, int pause=0) {
         // Deterministic low-level noise bursts with exact, silent gaps.
-        std::ofstream out(path,std::ios::binary);
+        std::ofstream out(dest,std::ios::binary);
         auto le = [&](unsigned v, int bytes=4) {
             for (int i=0; i<bytes; ++i) out.put(char(v>>(8*i)));
         };
@@ -21,12 +21,15 @@ void audio3_checks(agi::Context *c) {
         for (int i=0; i<rate*4; ++i) {
             int t = i/(rate/1000);
             seed = 1664525u*seed+1013904223u;
-            int amplitude = ((t>=500 && t<900) || (t>=1100 && t<1800)) ? 480 : 0;
+            bool voiced = pause ? (t < 1000-pause/2 || t >= 1000+pause/2)
+                                : ((t>=500 && t<900) || (t>=1100 && t<1800));
+            int amplitude = voiced ? 480 : 0;
             le(seed & 0x80000000u ? amplitude : -amplitude,2);
         }
         out.close();
         check(out.good(),"synthetic PCM written in the redirected profile");
-    }
+    };
+    noise(path);
     p.LoadAudio(path);
     check(p.AudioProvider() && p.AudioProvider()->GetDecodedSamples() >= 4*48000 &&
           c->audioController->GetDuration()==4000, "loaded four seconds through the native audio provider");
@@ -108,6 +111,47 @@ void audio3_checks(agi::Context *c) {
         s.Undo();
         check(snapshot()==original,"one undo restores the pre-analysis script");
     }
+    for (int tail : {1010,1050}) {
+        row(0)->End=tail;
+        row(4)->Start=1000;
+        file.Commit("short overlap",AssFile::COMMIT_DIAG_TIME);
+        one(4);
+        test(breath,[&](wxDialog *d) {
+            check(ok(d) && list(d)->GetString(0).Contains("01.100"),"delaying onset can fully clear overlap");
+            return wxID_CANCEL;
+        });
+        one(0);
+        test(breath,[&](wxDialog *d) {
+            check(choose(d,1) && ok(d) && list(d)->GetString(0).Contains("00.900"),
+                  "earlier offset can fully clear overlap");
+            return wxID_CANCEL;
+        });
+    }
+    row(0)->End=1150;
+    file.Commit("overlap cannot clear",AssFile::COMMIT_DIAG_TIME);
+    one(4);
+    test(breath,[&](wxDialog *d) {
+        check(!ok(d),"a remaining overlap still blocks a single-edge adjustment");
+        return wxID_CANCEL;
+    });
+    row(0)->End=1030;
+    row(4)->Start=1050;
+    row(2)->Start=875; row(2)->End=1790;
+    file.Commit("layered cue",AssFile::COMMIT_DIAG_TIME);
+    one(0);
+    test(breath,[&](wxDialog *d) {
+        check(choose(d,2) && ok(d) && list(d)->GetString(0).Contains("01.000"),
+              "a concurrent cue on another layer does not block a shared edge");
+        return wxID_CANCEL;
+    });
+    row(2)->Layer=0;
+    file.Commit("same layer conflict",AssFile::COMMIT_DIAG_META);
+    test(breath,[&](wxDialog *d) {
+        check(choose(d,2) && !ok(d),"a third same-layer cue still blocks a shared edge");
+        return wxID_CANCEL;
+    });
+    row(2)->Layer=1; row(2)->Start=100; row(2)->End=210;
+    file.Commit("restore layer",AssFile::COMMIT_DIAG_FULL);
     one(5);
     test(breath,[&](wxDialog *d) {
         check(!ok(d) && list(d) && list(d)->IsEmpty(),"steady silence offers no false edge");
@@ -128,6 +172,30 @@ void audio3_checks(agi::Context *c) {
         e.SetEventObject(bar); e.SetInt(t);
         return bar->GetEventHandler()->ProcessEvent(e);
     };
+    // Exercise the actual output device across repeated buffer refills.
+    // Only test ordering, not system latency, scheduling or output speed.
+    test(tap,[&](wxDialog *d) {
+        auto *audio=c->audioController.get();
+        check(seek(d,1000) && key(d,'P') && audio->IsPlaying(),"start actual playback clock");
+        wxStopWatch watch;
+        int previous=1000, samples=0, backwards=0;
+        while (watch.Time()<1000 && audio->IsPlaying()) {
+            wxMilliSleep(4);
+            wxYield();
+            if (!audio->IsPlaying()) break;
+            int current=audio->GetPlaybackPosition();
+            if (previous>current) ++backwards;
+            previous=current;
+            ++samples;
+        }
+        log<<"AUDIO CLOCK samples="<<samples<<" backsteps="<<backwards<<" last="<<previous<<std::endl;
+        check(!backwards,"playback clock is monotone across output buffer refills");
+        if (audio->IsPlaying()) key(d,'P');
+        check(seek(d,100) && key(d,'P') && audio->IsPlaying() && audio->GetPlaybackPosition()<1000,
+              "intentional backward seek starts a fresh clock");
+        key(d,'P');
+        return wxID_CANCEL;
+    });
     test(tap,[&](wxDialog *d) {
         check(list(d) && list(d)->GetCount()==3 && !ok(d),"tap queue excludes comments, other styles and layers");
         check(key(d,'P') && c->audioController->IsPlaying() && key(d,'P') && !c->audioController->IsPlaying(),
@@ -147,6 +215,16 @@ void audio3_checks(agi::Context *c) {
               list(d)->GetSelection()==2 && !ok(d),"Enter ends the line without starting another");
         check(seek(d,2500) && key(d,WXK_SPACE) && seek(d,3150) && key(d,WXK_RETURN) &&
               ok(d) && snapshot()==original,"all tap changes held until confirmation");
+        auto *bar=dynamic_cast<wxSlider*>(wxWindow::FindWindowByName("mochi-tap-seek",d));
+        auto *all=dynamic_cast<wxButton*>(wxWindow::FindWindowByLabel(wxString::FromUTF8("试听全部"),d));
+        check(bar && all && all->IsEnabled() && bar->GetValue()==3150,"cursor saved before audition");
+        wxCommandEvent event(wxEVT_BUTTON,all->GetId());
+        event.SetEventObject(all);
+        all->GetEventHandler()->ProcessEvent(event);
+        check(c->audioController->IsPlaying() && bar->GetValue()>=300 && bar->GetValue()<=1850,
+              "preview display follows the first audible interval");
+        check(key(d,'P') && !c->audioController->IsPlaying() && bar->GetValue()==3150,
+              "stopping preview restores the original tapping position");
         return wxID_OK;
     });
     check(row(0)->Start==300 && row(0)->End==1050 && row(4)->Start==1050 && row(4)->End==1850 &&
@@ -205,6 +283,23 @@ void audio3_checks(agi::Context *c) {
     check(row(0)->Start.GetMilliseconds()==301 && row(0)->End.GetMilliseconds()==1025,
           "SRT undo restores both original millisecond times");
     p.CloseSubtitles();
+    for (int gap : {20,60,80}) {
+        p.CloseAudio();
+        auto sample=path.parent_path()/("short-gap-"+std::to_string(gap)+".wav");
+        check(!agi::fs::Exists(sample),"short-gap test path unused");
+        noise(sample,gap);
+        p.LoadAudio(sample);
+        row(0)->Text="A"; row(0)->Start=200; row(0)->End=1030;
+        add(1050,1900,"B");
+        file.Commit("single short pause",AssFile::COMMIT_DIAG_FULL|AssFile::COMMIT_DIAG_ADDREM);
+        one(0);
+        test(breath,[&](wxDialog *d) {
+            check(choose(d,2) && (gap<40 ? !ok(d) : ok(d) && list(d)->GetString(0).Contains("01.000")),
+                  "isolated pause with steady neighbours, gap ms="+std::to_string(gap));
+            return wxID_CANCEL;
+        });
+        p.CloseSubtitles();
+    }
     hook.Unregister();
     p.CloseAudio();
     log << "NATIVE AUDIO TIMING PASS" << std::endl;

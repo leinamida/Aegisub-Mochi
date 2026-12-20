@@ -105,14 +105,27 @@ class ActionBar final : public wxPanel {
     std::vector<wxButton *> buttons;
     agi::signal::Connection setting, keys;
     Mode current = Always;
+    // On macOS FindFocus may return null when another window is key.
+    // Remember the last editing surface separately in each project.
+    bool audioFocus = false;
+    void OnChildFocus(wxChildFocusEvent& event) {
+        auto *child = event.GetWindow();
+        if (child && !IsDescendant(child))
+            audioFocus = c->audioBox && c->audioBox->IsDescendant(child);
+        event.Skip();
+    }
     Mode ContextMode() const {
         if (c->studioReview->InFlow()) return Review;
         if (c->videoController->IsPlaying() || c->audioController->IsPlaying()) return Playing;
+        // Scintilla retains its selection after focus moves to the waveform.
+        // Keep that selection for the editor, but expose the timing commands.
+        auto *focus = wxWindow::FindFocus();
+        bool focused = focus && GetParent()->IsDescendant(focus) && !IsDescendant(focus)
+            ? c->audioBox && c->audioBox->IsDescendant(focus) : audioFocus;
+        if (studio::audio::HasPending(c->audioController->GetTimingController()) ||
+            (focused && c->project->AudioProvider())) return Timing;
         auto *edit = c->textSelectionController->GetControl();
         if (edit && edit->GetSelectionStart() != edit->GetSelectionEnd()) return Text;
-        auto *focus = wxWindow::FindFocus();
-        if (studio::audio::HasPending(c->audioController->GetTimingController()) ||
-            (focus && c->audioBox && c->audioBox->IsDescendant(focus))) return Timing;
         return Normal;
     }
     void Hints() {
@@ -203,6 +216,7 @@ public:
     : wxPanel(parent), c(c), setting(OPT_SUB(option, &ActionBar::Visibility, this)),
       keys(hotkey::inst->AddHotkeyChangeListener(&ActionBar::Hints, this)) {
         SetName("mochi-actions");
+        parent->Bind(wxEVT_CHILD_FOCUS, &ActionBar::OnChildFocus, this);
         auto *row = new wxBoxSizer(wxHORIZONTAL);
         for (auto& a : actions) {
             if (a.mode == Normal && !mode) {

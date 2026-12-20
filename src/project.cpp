@@ -565,7 +565,8 @@ void Project::LoadList(std::vector<agi::fs::path> const& files) {
 			subs.clear();
 	}
 
-	if (!video.empty() && DoLoadVideo(video)) {
+	bool const opened_video = !video.empty() && DoLoadVideo(video);
+	if (opened_video) {
 		double dar = video_provider->GetDAR();
 		if (dar > 0)
 			context->videoController->SetAspectRatio(dar);
@@ -584,10 +585,17 @@ void Project::LoadList(std::vector<agi::fs::path> const& files) {
 
 	if (!audio.empty())
 		DoLoadAudio(audio, false);
-	else if (OPT_GET("Video/Open Audio")->GetBool() && audio_file != video_file)
+	else if (opened_video && OPT_GET("Video/Open Audio")->GetBool() && audio_file != video_file && video_provider->HasAudio())
 		DoLoadAudio(video_file, true);
 
 	if (!subs.empty()) {
+		// A script without links (notably SRT) must not immediately close
+		// media opened in the same request. Prefer a separate audio track
+		// linked by the script to the automatic fallback from a video.
+		if (opened_video) properties.video_file = video_file.generic_string();
+		if ((!audio.empty() && audio == audio_file) ||
+		    (opened_video && properties.audio_file.empty() && audio_file == video_file))
+			properties.audio_file = audio_file.generic_string();
 		// Sidecars opened explicitly alongside the script take precedence.
 		if (!timecodes.empty()) properties.timecodes_file = timecodes.generic_string();
 		if (!keyframes.empty()) properties.keyframes_file = keyframes.generic_string();

@@ -69,6 +69,10 @@
             }
             return display->GetToolTipText();
         };
+        // Force invalidation and check the very first motion, before any
+        // subsequent paint or idle event has a chance to rebuild the cache.
+        cmd::call("audio/studio/labels",c);
+        cmd::call("audio/studio/labels",c);
         bool hit=false;
         for(int y=16;y<80 && !hit;y+=3) {
             for(int x=6;x<display->GetClientSize().x && !hit;x+=12) {
@@ -77,6 +81,31 @@
         }
         check(hit, "native spectrum hover supplies full active dialogue text");
         check(hover(10,1).empty(), "tooltip clears when leaving label");
+        auto *bar=wxWindow::FindWindowByName("mochi-actions",c->frame);
+        auto *words=wxWindow::FindWindowByName("edit/line/word/next",bar);
+        auto *link=wxWindow::FindWindowByName("audio/studio/link",bar);
+        check(bar && words && link,"contextual bar buttons exist");
+        wxTimer probe(bar);
+        auto refresh=[&] {
+            wxTimerEvent ev(probe);
+            bar->GetEventHandler()->ProcessEvent(ev);
+        };
+        editor->SetFocus();
+        editor->SetSelection(0,3);
+        refresh();
+        check(words->IsShown() && !link->IsShown(),"editor selection exposes word actions");
+        display->SetFocus();
+        // The fixture may have no key NSWindow. Dispatch the same focus
+        // event Cocoa sends when the user clicks the spectrum.
+        wxChildFocusEvent focus(display);
+        display->GetEventHandler()->ProcessEvent(focus);
+        refresh();
+        log << "Bar focus audio=" << display->HasFocus() << " words=" << words->IsShown()
+            << " timing=" << link->IsShown() << " sel=" << editor->GetSelectionEnd() << std::endl;
+        check(!words->IsShown() && link->IsShown() && editor->GetSelectionEnd()==3,
+              "audio focus takes priority without clearing the text selection");
+        editor->SetSelection(0,0);
+        editor->SetFocus();
     }
     cmd::call("audio/studio/labels", c);
     labels.clear();

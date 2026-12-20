@@ -59,6 +59,7 @@ public:
 };
 
 class SRTSubtitleFormat final : public SubtitleFormat {
+	static void PrepareForWrite(AssFile &file);
 	std::string ConvertTags(const AssDialogue *diag) const;
 public:
 	SRTSubtitleFormat();

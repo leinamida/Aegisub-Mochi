@@ -3,6 +3,9 @@
 #include "ass_file.h"
 #ifdef TEST_REGRESS
 #include "base_grid.h"
+#include "ass_exporter.h"
+#include "timing_qc.h"
+#include <chrono>
 #include "command/studio_qc.h"
 #include "command/studio_reference.h"
 #include <wx/checklst.h>
@@ -57,8 +60,8 @@ template<class F> void guarded(F f) {
 #include "beta_checks.h"
 #include "parts_checks.h"
 #include "audio3_checks.h"
-#include "qc3_checks.h"
 template<class T> T* bytype(wxWindow *top);
+#include "qc3_checks.h"
 #include "tools_checks.h"
 #include "video_checks.h"
 #endif

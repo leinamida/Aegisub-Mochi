@@ -64,6 +64,8 @@ constexpr const char *labels[] = {
 static_assert(std::size(labels) == RuleCount);
 
 struct Scope {
+    // All is a live scope, not the set of names present at the last scan.
+    bool all_styles = true;
     std::set<std::string> styles;
     bool skip_effects = true;
     bool merge_styles = false;
@@ -140,16 +142,26 @@ struct TextFacts {
         *this = {};
         raw = line.Text.get();
         mask = ignore;
-        std::string plain;
+        std::string plain, notes;
         try {
             if (raw.find_first_of("{}") == std::string::npos) plain = raw;
             else for (auto& block : line.ParseTags()) {
                 if (block->GetType() == AssBlockType::DRAWING) effect = true;
                 else if (block->GetType() == AssBlockType::PLAIN) plain += block->GetText();
+                else if (block->GetType() == AssBlockType::COMMENT) notes += " " + block->GetText();
                 else if (auto *ovr = dynamic_cast<AssDialogueBlockOverride*>(block.get())) {
                     for (auto const& tag : ovr->Tags) {
                         auto const& name = tag.Name;
                         if (!tag.IsValid()) malformed = true;
+                        // The ASS parser accepts an arbitrary string as the
+                        // parameter of a known numeric override (e.g. blurX).
+                        for (auto const& param : tag.Params) {
+                            if (param.omitted || param.GetType()!=VariableDataType::FLOAT) continue;
+                            auto value=U(param.Get<std::string>());
+                            value.Trim().Trim(false);
+                            double n;
+                            if (!value.empty() && (!value.ToCDouble(&n) || !std::isfinite(n))) malformed=true;
+                        }
                         if (name == "\\pos" || name == "\\move" || name == "\\clip" ||
                             name == "\\iclip" || name == "\\org" || name == "\\t" ||
                             name == "\\k" || name == "\\K" || name == "\\kf" ||
@@ -184,7 +196,7 @@ struct TextFacts {
         text.Trim().Trim(false);
         visible = text.ToStdString(wxConvUTF8);
         punctuation = any_of(visible,{"，，","。。","！！","？？","、、","；；","：：",",,","!!","??",";;"});
-        auto upper = U(raw).Upper().ToStdString(wxConvUTF8);
+        auto upper = U(visible + notes).Upper().ToStdString(wxConvUTF8);
         placeholder = any_of(upper,{"TODO","FIXME","TBD","待译","待翻","待校","待确认","听不清",
                                     "未翻译","译注","???","？？？"}) || visible == "XXX";
     }
@@ -251,7 +263,7 @@ struct Scanner {
             results.push_back({std::move(item),frame,std::move(detail),std::move(version),ignored});
         };
         for (auto const& d : c->ass->Events) {
-            if (d.Comment || !scope.styles.contains(d.Style.get())) continue;
+            if (d.Comment || (!scope.all_styles && !scope.styles.contains(d.Style.get()))) continue;
             auto& text = cache[d.Id];
             text.read(d,mask);
             if (scope.skip_effects && (text.effect || !d.Effect.get().empty())) continue;
@@ -292,7 +304,7 @@ struct Scanner {
             if (text.punctuation) add(row,Punctuation,"相同标点连续出现，请确认是否为语气需要");
             if (text.brackets) add(row,Brackets,"括号或引号未成对，请留意跨句引用");
             if (text.placeholder) add(row,Placeholder,"可能有未处理的译注或占位文字");
-            if (text.malformed) add(row,Tags,"检查标签名、大括号和标签内的圆括号");
+            if (text.malformed) add(row,Tags,"检查标签名、数值参数、大括号和标签内的圆括号");
             if (!srt) {
                 auto [i,fresh] = styles.try_emplace(d.Style.get(),nullptr);
                 if (fresh) i->second = c->ass->GetStyle(d.Style.get());
@@ -401,12 +413,10 @@ void show_checks(agi::Context *c) {
     std::set<std::string> used;
     for (auto const& line : c->ass->Events) if (!line.Comment) used.insert(line.Style.get());
     std::vector<std::string> names(used.begin(),used.end());
-    bool any = false;
     for (auto const& name : names) {
         int i = styles->Append(U(name.empty() ? "（空样式）" : name));
-        if (scan->scope.styles.contains(name)) { styles->Check(i); any = true; }
+        if (scan->scope.all_styles || scan->scope.styles.contains(name)) styles->Check(i);
     }
-    if (!any) for (unsigned i=0;i<styles->GetCount();++i) styles->Check(i);
     sidebar->Add(styles,1,wxEXPAND);
     auto *scope_row = new wxBoxSizer(wxHORIZONTAL);
     auto *all = new wxButton(&d,wxID_ANY,U("全选"),wxDefaultPosition,wxDefaultSize,wxBU_EXACTFIT);
@@ -542,17 +552,26 @@ void show_checks(agi::Context *c) {
     list->Bind(wxEVT_LIST_ITEM_DESELECTED,[&](wxListEvent&){ update(); });
     list->Bind(wxEVT_LIST_ITEM_ACTIVATED,[&](wxListEvent&){ if (valid(selected())) d.EndModal(wxID_OK); });
     filter->Bind(wxEVT_CHOICE,[&](wxCommandEvent&){ rescan(); });
-    styles->Bind(wxEVT_CHECKLISTBOX,[&](wxCommandEvent&){ rescan(); });
+    styles->Bind(wxEVT_CHECKLISTBOX,[&](wxCommandEvent&){
+        scan->scope.all_styles=true;
+        for (unsigned i=0;i<names.size();++i) if (!styles->IsChecked(i)) {
+            scan->scope.all_styles=false;
+            break;
+        }
+        rescan();
+    });
     effects->Bind(wxEVT_CHECKBOX,[&](wxCommandEvent&){ rescan(); });
     merge->Bind(wxEVT_CHECKBOX,[&](wxCommandEvent&){ rescan(); });
     ignored->Bind(wxEVT_CHECKBOX,[&](wxCommandEvent&){ rescan(); });
     all->Bind(wxEVT_BUTTON,[&](wxCommandEvent&){
+        scan->scope.all_styles=true;
         for (unsigned i=0;i<names.size();++i) styles->Check(i);
         rescan();
     });
     one->Bind(wxEVT_BUTTON,[&](wxCommandEvent&){
         auto *line=c->selectionController->GetActiveLine();
         if (!line) return;
+        scan->scope.all_styles=false;
         for (unsigned i=0;i<names.size();++i) styles->Check(i,names[i]==line->Style.get());
         rescan();
     });

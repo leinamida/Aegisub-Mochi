@@ -23,6 +23,7 @@
 #include <array>
 #include <map>
 #include <set>
+#include <string_view>
 #include <libaegisub/fs.h>
 #include <wx/button.h>
 #include <wx/choice.h>
@@ -81,25 +82,126 @@ std::string stamp(int t) {
 }
 std::string period(Cue const& cue) { return stamp(cue.start) + " – " + stamp(cue.end); }
 
-// Compare a sequence of numeric tokens, ignoring ASS overrides and digit width.
-// This is a hint for humans, not a language-specific currency/date conversion.
-std::vector<std::string> numbers(std::string const& text) {
-    std::vector<std::string> values;
-    std::string digits;
-    auto flush = [&] {
-        if (digits.empty()) return;
-        auto p = digits.find_first_not_of('0');
-        values.push_back(p == std::string::npos ? "0" : digits.substr(p));
-        digits.clear();
-    };
+// Keep numbers as strings: subtitle amounts and IDs can exceed floating
+// point precision. Normalize typographic width before parsing separators.
+std::u32string normalized(std::string const& text) {
+    std::u32string s;
     for (auto ch : to_wx(text)) {
-        int n = wxUniChar(ch).GetValue();
-        if (n >= 0xff10 && n <= 0xff19) n -= 0xff10 - '0';
-        if (n >= '0' && n <= '9') digits += char(n);
-        else flush();
+        char32_t n = wxUniChar(ch).GetValue();
+        if (n >= 0xff01 && n <= 0xff5e) n -= 0xfee0;
+        if (n == 0x2212) n = U'-';
+        if (n == 0xffe5) n = U'¥';
+        if (n == 0xffe1) n = U'£';
+        if (n == 0xffe6) n = U'₩';
+        if (n == 0x3000 || n == 0xa0) n = U' ';
+        if (n >= U'a' && n <= U'z') n -= U'a'-U'A';
+        s.push_back(n);
     }
-    flush();
-    return values;
+    return s;
+}
+bool digit(char32_t ch) { return ch >= U'0' && ch <= U'9'; }
+std::string integer(std::u32string_view s) {
+    size_t start = s.find_first_not_of(U'0');
+    if (start == s.npos) return "0";
+    return std::string(s.begin()+start,s.end());
+}
+
+struct Figures {
+    std::vector<std::string> values;
+    std::vector<std::string_view> currencies;
+};
+Figures numbers(std::string const& text) {
+    Figures result;
+    auto s = normalized(text);
+    auto at = [&](size_t i){ return i < s.size() ? s[i] : U'\0'; };
+    auto digits = [&](size_t i) { while (digit(at(i))) ++i; return i; };
+    auto slice = [&](size_t i,size_t end){ return std::u32string_view(s).substr(i,end-i); };
+    // Distinguish dates from decimal quantities. Do not infer month/day
+    // order from an ambiguous localized date, or treat '-' as a minus.
+    auto date = [&](size_t begin, size_t yearEnd) -> size_t {
+        char32_t sep = at(yearEnd);
+        if (yearEnd-begin != 4 || !(sep == U'年' || sep == U'-' || sep == U'/' || sep == U'.')) return 0;
+        size_t m = yearEnd+1, me = digits(m);
+        if (me == m || me-m > 2 || at(me) != (sep == U'年' ? U'月' : sep)) return 0;
+        size_t d = me+1, de = digits(d);
+        if (de == d || de-d > 2) return 0;
+        auto month = integer(slice(m,me)), day = integer(slice(d,de));
+        if (std::stoi(month) < 1 || std::stoi(month) > 12 || std::stoi(day) < 1 || std::stoi(day) > 31) return 0;
+        result.values.push_back(integer(slice(begin,yearEnd))+"/"+month+"/"+day);
+        return de + (at(de) == U'日');
+    };
+    // Compare explicit currency units independently of their position before
+    // or after the amount. No exchange-rate conversion is implied.
+    static constexpr struct { std::u32string_view unit; std::string_view code; } money[] = {
+        {U"美元","USD"}, {U"美金","USD"}, {U"USD","USD"}, {U"$","USD"},
+        {U"人民币","CNY"}, {U"RMB","CNY"}, {U"CNY","CNY"}, {U"元","CNY"},
+        {U"日元","JPY"}, {U"日圆","JPY"}, {U"JPY","JPY"}, {U"円","JPY"},
+        {U"欧元","EUR"}, {U"EUR","EUR"}, {U"€","EUR"},
+        {U"英镑","GBP"}, {U"GBP","GBP"}, {U"£","GBP"},
+        {U"韩元","KRW"}, {U"KRW","KRW"}, {U"₩","KRW"},
+        {U"港元","HKD"}, {U"港币","HKD"}, {U"HKD","HKD"}, {U"HK$","HKD"},
+        {U"¥","YEN_OR_YUAN"}
+    };
+    std::string sign;
+    for (size_t i = 0; i < s.size();) {
+        char32_t ch = s[i];
+        if (ch == U'-' || ch == U'+') {
+            sign = i && digit(s[i-1]) ? "" : std::string(1,char(ch));
+            ++i;
+            continue;
+        }
+        if (!digit(ch) && !(ch == U'.' && digit(at(i+1)))) {
+            size_t before = i;
+            for (auto [unit,code] : money) {
+                if (slice(i,s.size()).starts_with(unit)) {
+                    size_t l = i, r = i+unit.size();
+                    while (l && s[l-1] == U' ') --l;
+                    while (at(r) == U' ') ++r;
+                    if ((l && digit(at(l-1))) || digit(at(r)) ||
+                        ((at(r) == U'-' || at(r) == U'+') && digit(at(r+1))))
+                        result.currencies.push_back(code);
+                    i += unit.size();
+                    break;
+                }
+            }
+            if (i == before) {
+                if (ch != U' ') sign.clear();
+                ++i;
+            }
+            continue;
+        }
+        size_t begin = i;
+        i = digits(i);
+        if (size_t end = date(begin,i)) { i = end; sign.clear(); continue; }
+        std::u32string whole(slice(begin,i));
+        if (!whole.empty() && whole.size() <= 3) {
+            while (at(i) == U',' && digits(i+1) == i+4) {
+                whole.append(slice(i+1,i+4));
+                i += 4;
+            }
+        }
+        auto value = sign + integer(whole);
+        sign.clear();
+        if (at(i) == U'.' && digit(at(i+1))) {
+            size_t start = i+1;
+            i = digits(start);
+            auto fraction = slice(start,i);
+            while (!fraction.empty() && fraction.back() == U'0') fraction.remove_suffix(1);
+            if (!fraction.empty()) value += "." + std::string(fraction.begin(),fraction.end());
+        }
+        result.values.push_back(std::move(value));
+    }
+    return result;
+}
+bool units_differ(Figures const& a,Figures const& b) {
+    if (a.currencies.size() != b.currencies.size()) return true;
+    auto yen = [](auto unit){ return unit == "JPY" || unit == "CNY"; };
+    for (size_t i=0;i<a.currencies.size();++i) {
+        auto x=a.currencies[i], y=b.currencies[i];
+        if (x == y || (x == "YEN_OR_YUAN" && yen(y)) || (y == "YEN_OR_YUAN" && yen(x))) continue;
+        return true;
+    }
+    return false;
 }
 enum Flag { Missing = 1, Extra = 2, Drift = 4, Digits = 8, Multiple = 16, Empty = 32, Invalid = 64 };
 struct Pair {
@@ -165,6 +267,7 @@ std::vector<Pair> compare(std::vector<Cue> const& main, std::vector<Cue> const& 
             Pair p;
             p.main.push_back(i);
             p.Add(Extra,"仅主稿");
+            if (main[i].text.empty()) p.Add(Empty,"待填文字");
             out.push_back(std::move(p));
         }
     }
@@ -175,13 +278,19 @@ std::vector<Pair> compare(std::vector<Cue> const& main, std::vector<Cue> const& 
         if (p.main.empty()) p.Add(Missing,"疑漏句");
         else if (p.main.size() > 1 || count[p.main.front()] > 1) {
             p.Add(Multiple,p.main.size() > 1 ? "多句对一" : "一句对多");
+            if (std::any_of(p.main.begin(),p.main.end(),[&](int i){ return main[i].text.empty(); }))
+                p.Add(Empty,"待填文字");
             std::sort(p.main.begin(),p.main.end(),[&](int i,int j){return main[i].start < main[j].start;});
         }
         else {
             auto& a = main[p.main.front()];
             if (a.text.empty()) p.Add(Empty,"待填文字");
             if (std::abs(b.start-a.start) >= 250 || std::abs(b.end-a.end) >= 250) p.Add(Drift,"疑错位");
-            if (!a.text.empty() && numbers(a.text) != numbers(b.text)) p.Add(Digits,"数字不同");
+            if (!a.text.empty()) {
+                auto x = numbers(a.text), y = numbers(b.text);
+                if (x.values != y.values) p.Add(Digits,"数字不同");
+                if (units_differ(x,y)) p.Add(Digits,"币种不同");
+            }
             if (!p.flags) p.status = "匹配";
         }
     }
@@ -283,12 +392,15 @@ class Reference final : public wxDialog {
         grid->EnsureVisible(n);
         Detail();
     }
-    void Follow(bool fallback) {
+    void Follow() {
         if (dirty || updating) return;
         auto *l = c->selectionController->GetActiveLine();
         if (l) for (long i = 0; i < long(grid->visible.size()); ++i)
             for (auto m : grid->At(i)->main) if (grid->main[m].id == l->Id) return Select(i);
-        if (fallback) Select(0);
+        // An excluded active line must never inherit a writable selection
+        // from a previous row, or silently select the first filtered match.
+        if (long n = grid->Index(); n >= 0) grid->SetItemState(n,0,wxLIST_STATE_SELECTED);
+        Detail();
     }
     void Filter() {
         updating = true;
@@ -307,8 +419,7 @@ class Reference final : public wxDialog {
         updating = false;
         note("显示 " + std::to_string(grid->visible.size()) + " / " + std::to_string(grid->pairs.size()) +
              "   ·   待看 " + std::to_string(issues) + "   ·   主稿换行时跟随，双击可定位");
-        Follow(true);
-        Detail();
+        Follow();
     }
     void Rebuild() {
         debounce.Stop();
@@ -332,9 +443,17 @@ class Reference final : public wxDialog {
         Filter();
     }
     std::string Candidate(Pair const& p, int& start, int& end) const {
-        if (p.ref < 0 || p.flags & (Invalid|Multiple)) return "仅可从有效的一对一匹配取时间，或为漏句补空行。";
+        if (p.ref < 0 || (p.flags & (Invalid|Multiple))) return "仅可从有效的一对一匹配取时间，或为漏句补空行。";
         auto& r = grid->ref[p.ref];
         auto *m = p.main.empty() ? nullptr : &grid->main[p.main.front()];
+        auto *activeLine = c->selectionController->GetActiveLine();
+        // A user may select any reference cue to compute an offset, even
+        // when a different main line is active. Require navigation before
+        // transferring a paired time. Recheck at the actual write as well.
+        if (m && (!activeLine || activeLine->Id != m->id))
+            return "要取时间，请先双击定位到对应主稿行。对齐偏移仍可使用当前主稿行。";
+        long typed = 0;
+        if (!offset->GetValue().ToLong(&typed) || typed != shift) return "请先应用参考偏移或归零。";
         auto name = m ? m->style : style(primary);
         if (!m && (name.empty() || !c->ass->GetStyle(name))) return "请先指定主稿中已有的样式，再补空行。";
         bool ms = milliseconds();
@@ -361,7 +480,11 @@ class Reference final : public wxDialog {
         if (updating) return;
         for (auto *b : {align,hear,jump,take,insert}) b->Disable();
         auto *p = selected();
-        if (!p) { detail->ChangeValue(to_wx(dirty ? "正在更新对照…" : "没有符合筛选条件的字幕。")); return; }
+        if (!p) {
+            detail->ChangeValue(to_wx(dirty ? "正在更新对照…" : grid->visible.empty() ?
+                "没有符合筛选条件的字幕。" : "当前主稿行未在对照列表中选中。请选择参考句对齐偏移，或双击定位。"));
+            return;
+        }
         auto *r = p->ref < 0 ? nullptr : &grid->ref[p->ref];
         auto *m = p->main.empty() ? nullptr : &grid->main[p->main.front()];
         align->Enable(r && c->selectionController->GetActiveLine());
@@ -503,6 +626,7 @@ public:
         auto *options = row();
         options->Add(new wxStaticText(this,wxID_ANY,to_wx("参考偏移（毫秒）")),0,wxALIGN_CENTER_VERTICAL);
         offset = new wxTextCtrl(this,wxID_ANY,"0",wxDefaultPosition,FromDIP(wxSize(96,-1)),wxTE_PROCESS_ENTER);
+        offset->Bind(wxEVT_TEXT,[this](wxCommandEvent&){ if (!updating) Detail(); });
         offset->Bind(wxEVT_TEXT_ENTER,[this](wxCommandEvent&){ Offset(false); });
         options->Add(offset,0,wxALIGN_CENTER_VERTICAL|wxRIGHT,5);
         button(options,"应用偏移",[this]{Offset(false);});
@@ -519,6 +643,7 @@ public:
             note("当前筛选下没有疑点。");
         });
         grid = new Grid(this);
+        grid->Bind(wxEVT_LIST_ITEM_DESELECTED,[this](wxListEvent&){ Detail(); });
         grid->Bind(wxEVT_LIST_ITEM_SELECTED,[this](wxListEvent&){ Detail(); });
         grid->Bind(wxEVT_LIST_ITEM_ACTIVATED,[this](wxListEvent&){ Go(false); });
         outer->Add(grid,1,wxEXPAND|wxALL,9);
@@ -547,7 +672,7 @@ public:
         times = c->project->AddTimecodesListener(invalidate);
         video = c->project->AddVideoProviderListener(invalidate);
         audio = c->project->AddAudioProviderListener(invalidate);
-        active = c->selectionController->AddActiveLineListener([this]{ if (!IsBeingDeleted()) Follow(false); });
+        active = c->selectionController->AddActiveLineListener([this]{ if (!IsBeingDeleted()) Follow(); });
         opened = c->subsController->AddFileOpenListener([this]{ debounce.Stop(); if (!IsBeingDeleted()) Close(); });
         Bind(wxEVT_TIMER,[this](wxTimerEvent&){ if (!IsBeingDeleted()) Rebuild(); });
     }

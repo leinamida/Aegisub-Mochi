@@ -21,14 +21,13 @@ inline void project_srt(std::vector<StudioReview::Line> const& saved,
     auto require = [](bool ok) {
         if (!ok) throw std::runtime_error("Cannot associate saved SRT cues with the review journal");
     };
-    // RecombineOverlaps and MergeIdentical compare agi::Time at centisecond
-    // precision. Retain the reader's exact millisecond values in the journal.
-    auto tick = [](int ms) { return (ms + 5) / 10; };
+    // The SRT writer sorts and splits in exact milliseconds. Even a one-ms
+    // overlap is a real cue and the same interval must receive its markers.
     std::vector<Line const*> rows;
     for (auto const& line : saved)
         if (!line.text.empty()) rows.push_back(&line);
     std::stable_sort(rows.begin(), rows.end(), [&](auto a, auto b) {
-        return tick(a->start) < tick(b->start);
+        return a->start < b->start;
     });
 
     struct Cue {
@@ -52,20 +51,20 @@ inline void project_srt(std::vector<StudioReview::Line> const& saved,
         // The writer only splits and joins occupied intervals. Check coverage
         // in both directions before associating any marks with the new rows.
         for (size_t i = 0; i < disk.size(); ++i) {
-            cues[i].covered = tick(disk[i].start);
-            require(cues[i].covered < tick(disk[i].end));
-            require(!i || tick(disk[i - 1].end) <= cues[i].covered);
+            cues[i].covered = disk[i].start;
+            require(cues[i].covered < disk[i].end);
+            require(!i || disk[i - 1].end <= cues[i].covered);
         }
         size_t first = 0;
         for (auto row : rows) {
-            int covered = tick(row->start), end = tick(row->end);
+            int covered = row->start, end = row->end;
             require(covered < end);
-            while (first < disk.size() && tick(disk[first].end) <= covered) ++first;
+            while (first < disk.size() && disk[first].end <= covered) ++first;
             size_t next = first;
-            while (next < disk.size() && tick(disk[next].start) < end) {
-                int start = tick(disk[next].start);
-                require(start <= covered && tick(row->start) <= cues[next].covered);
-                covered = std::min(end, tick(disk[next].end));
+            while (next < disk.size() && disk[next].start < end) {
+                int start = disk[next].start;
+                require(start <= covered && row->start <= cues[next].covered);
+                covered = std::min(end, disk[next].end);
                 cues[next].covered = std::max(cues[next].covered, covered);
                 ++cues[next].sources;
                 ++next;
@@ -74,7 +73,7 @@ inline void project_srt(std::vector<StudioReview::Line> const& saved,
             spans.emplace(row->id, Span{first, next, first});
         }
         for (size_t i = 0; i < disk.size(); ++i)
-            require(cues[i].covered == tick(disk[i].end));
+            require(cues[i].covered == disk[i].end);
     }
 
     for (auto row : rows) {

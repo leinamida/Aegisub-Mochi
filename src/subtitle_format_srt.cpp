@@ -413,10 +413,7 @@ void SRTSubtitleFormat::WriteFile(const AssFile *src, agi::fs::path const& filen
 
 	// Convert to SRT
 	AssFile copy(*src);
-	copy.Sort();
-	StripComments(copy);
-	RecombineOverlaps(copy);
-	MergeIdentical(copy);
+	PrepareForWrite(copy);
 #ifdef _WIN32
 	ConvertNewlines(copy, "\r\n", false);
 #else
@@ -439,14 +436,18 @@ bool SRTSubtitleFormat::CanSave(const AssFile *file) const {
 
 	auto def = boost::flyweight<std::string>("Default");
 	for (auto const& line : file->Events) {
-		if (line.Style != def)
+		// Export may deliberately drop ASS-only fields. A normal save must
+		// never report a clean document after discarding them or an empty cue.
+		if (line.Style != def || line.Comment || line.Text.get().empty() || line.Layer != 0 ||
+		    !line.Actor.get().empty() || !line.Effect.get().empty() || !line.ExtradataIds.get().empty() ||
+		    line.Margin[0] || line.Margin[1] || line.Margin[2])
 			return false;
 
 		auto blocks = line.ParseTags();
 		for (auto ovr : blocks | agi::of_type<AssDialogueBlockOverride>()) {
 			// Verify that all overrides used are supported
 			for (auto const& tag : ovr->Tags) {
-				if (tag.Name.size() != 2)
+				if (!tag.IsValid() || tag.Name.size() != 2)
 					return false;
 				if (!strchr("bisu", tag.Name[1]))
 					return false;

@@ -52,6 +52,7 @@
 #include <AL/alc.h>
 #endif
 
+#include <algorithm>
 #include <vector>
 #include <wx/timer.h>
 
@@ -83,16 +84,16 @@ class OpenALPlayer final : public AudioPlayer, wxTimer {
 	/// Index into buffers, first free (unqueued) buffer to be filled
 	ALsizei buf_first_free = 0;
 
-	/// Index into buffers, first queued (non-free) buffer
-	ALsizei buf_first_queued = 0;
-
 	/// Number of free buffers
 	ALsizei buffers_free = 0;
 
 	/// Number of buffers which have been fully played since playback was last started
 	ALsizei buffers_played = 0;
 
-	wxStopWatch playback_segment_timer;
+	// The source offset is relative to the start of the still queued
+	// buffers. buffers_played counts only those already unqueued.
+	int64_t played_frame = 0;
+	wxStopWatch playback_timer; // fallback for devices without AL_SAMPLE_OFFSET
 
 	/// Buffer to decode audio into
 	std::vector<char> decode_buffer;
@@ -112,7 +113,11 @@ public:
 
 	void Play(int64_t start,int64_t count) override;
 	void Stop() override;
-	bool IsPlaying() override { return playing; }
+	bool IsPlaying() override {
+		// Match the audio controller's 200-sample drain allowance while
+		// reporting a cursor bounded by the end of the requested range.
+		return playing && played_frame < end_frame + 200;
+	}
 
 	int64_t GetEndPosition() override { return end_frame; }
 	int64_t GetCurrentPosition() override;
@@ -130,7 +135,7 @@ OpenALPlayer::OpenALPlayer(agi::AudioProvider *provider)
 	if (!device) throw AudioPlayerOpenError("Failed opening default OpenAL device");
 
 	// Determine buffer length
-	decode_buffer.resize(samplerate * bpf / num_buffers / 2); // buffers for half a second of audio
+	decode_buffer.resize((samplerate / num_buffers / 2) * bpf); // buffers for half a second of audio
 }
 
 OpenALPlayer::~OpenALPlayer()
@@ -196,39 +201,27 @@ void OpenALPlayer::Play(int64_t start, int64_t count)
 	// Set params
 	start_frame = start;
 	cur_frame = start;
-	end_frame = start + count;
+	played_frame = start;
+	end_frame = start + std::max<int64_t>(count, 0);
 	playing = true;
 
 	// Prepare buffers
 	buffers_free = num_buffers;
 	buffers_played = 0;
 	buf_first_free = 0;
-	buf_first_queued = 0;
 	FillBuffers(num_buffers);
 
 	// And go!
 	alSourcePlay(source);
 	wxTimer::Start(100);
-	playback_segment_timer.Start();
+	playback_timer.Start();
 }
 
 void OpenALPlayer::Stop()
 {
-	TeardownContext();
-	if (!playing) return;
-
-	// Reset data
 	wxTimer::Stop();
 	playing = false;
-	start_frame = 0;
-	cur_frame = 0;
-	end_frame = 0;
-
-	// Then drop the playback
-	alcMakeContextCurrent(context);
-	alSourceStop(source);
-	alSourcei(source, AL_BUFFER, 0);
-	alcMakeContextCurrent(nullptr);
+	TeardownContext();
 }
 
 void OpenALPlayer::FillBuffers(ALsizei count)
@@ -256,49 +249,60 @@ void OpenALPlayer::FillBuffers(ALsizei count)
 
 void OpenALPlayer::Notify()
 {
-	InitContext();
+	if (!playing || !context) return;
 	alcMakeContextCurrent(context);
-	ALsizei newplayed;
+	ALsizei newplayed = 0;
 	alGetSourcei(source, AL_BUFFERS_PROCESSED, &newplayed);
 
 	LOG_D("player/audio/openal") << "buffers_played=" << buffers_played << " newplayed=" << newplayed;
 
-	if (newplayed > 0) {
+	if (newplayed > 0 && newplayed <= num_buffers) {
 		// Reclaim buffers
 		ALuint bufs[num_buffers];
-		for (ALsizei i = 0; i < newplayed; ++i) {
-			bufs[i] = buffers[buf_first_queued];
-			buf_first_queued = (buf_first_queued + 1) % num_buffers;
-		}
+		alGetError();
 		alSourceUnqueueBuffers(source, newplayed, bufs);
+		if (alGetError() != AL_NO_ERROR) return;
 		buffers_free += newplayed;
 
 		// Update
 		buffers_played += newplayed;
-		playback_segment_timer.Start();
-
-		// Fill more buffers
+		// A busy main thread may have let the entire queue drain.
 		FillBuffers(newplayed);
+		ALint state = 0;
+		alGetSourcei(source, AL_SOURCE_STATE, &state);
+		if (state == AL_STOPPED && newplayed == num_buffers)
+			alSourcePlay(source);
 	}
 
-	LOG_D("player/audio/openal") << "frames played=" << (buffers_played - num_buffers) * decode_buffer.size() / bpf << " num frames=" << end_frame - start_frame;
-	// Check that all of the selected audio plus one full set of buffers has been queued
-	if ((buffers_played - num_buffers) * (int64_t)decode_buffer.size() > (end_frame - start_frame) * bpf) {
-		Stop();
-	}
+	// Leave the final cursor intact until AudioController consumes it
+	// and either advances to the next review range or calls Stop().
+	GetCurrentPosition();
+	if (!IsPlaying()) wxTimer::Stop();
 }
 
 void OpenALPlayer::SetEndPosition(int64_t pos)
 {
-	end_frame = pos;
+	end_frame = std::max(start_frame, pos);
 }
 
 int64_t OpenALPlayer::GetCurrentPosition()
 {
-	// FIXME: this should be based on not duration played but actual sample being heard
-	// (during video playback, cur_frame might get changed to resync)
-	long extra = playback_segment_timer.Time();
-	return buffers_played * decode_buffer.size() / bpf + start_frame + extra * samplerate / 1000;
+	if (!playing || !context) return 0;
+	if (alcGetCurrentContext() != context) alcMakeContextCurrent(context);
+	const int64_t frames = decode_buffer.size() / bpf;
+	const int64_t first = start_frame + int64_t(buffers_played) * frames;
+	ALint offset = 0;
+	alGetError();
+	alGetSourcei(source, AL_SAMPLE_OFFSET, &offset);
+	// A timer reset at each refill loses any partially played buffer.
+	// Read the device head instead. For drivers without offsets fall back
+	// to one clock per Play, bounded by the submitted queue.
+	int64_t position = first + offset;
+	if (alGetError() != AL_NO_ERROR || offset < 0 || offset > num_buffers * frames)
+		position = std::clamp(start_frame + int64_t(playback_timer.Time()) * samplerate / 1000,
+		                      first, first + num_buffers * frames);
+	played_frame = std::max(played_frame, position);
+	return std::min(played_frame, end_frame);
 }
 }
 

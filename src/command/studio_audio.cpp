@@ -185,7 +185,11 @@ std::vector<int> find_pauses(agi::AudioProvider const& src, int at, Edge edge, w
 	}
 	auto sorted = levels;
 	std::sort(sorted.begin(), sorted.end());
-	double floor = sorted[sorted.size()/12], loud = sorted[sorted.size()*9/10];
+	// The 1.12-second window may contain just one short pause. Do not
+	// estimate the background from voiced bins outside that pause.
+	constexpr size_t min_quiet = 8; // 40 ms of uninterrupted quiet
+	double floor = sorted[std::min(sorted.size()/12, min_quiet-1)];
+	double loud = sorted[sorted.size()*9/10];
 	reason = to_wx("附近没有清楚的强弱变化，保留原轴。可手动移近后重试。");
 	if (loud < 110 || loud < 4 * floor) return {};
 	double quiet = floor + (loud-floor) * .15;
@@ -201,7 +205,7 @@ std::vector<int> find_pauses(agi::AudioProvider const& src, int at, Edge edge, w
 		if (levels[i] > quiet) { ++i; continue; }
 		int a = i++;
 		while (i < int(levels.size()) && levels[i] <= quiet) ++i;
-		if (i-a < 9) continue;
+		if (size_t(i-a) < min_quiet) continue;
 		if (edge != Edge::Start && !sustained(a-1,-1)) continue;
 		if (edge != Edge::End && !sustained(i,1)) continue;
 		if (edge == Edge::Seam && (i-a)*step > 400) continue;
@@ -216,7 +220,7 @@ std::vector<int> find_pauses(agi::AudioProvider const& src, int at, Edge edge, w
 std::optional<Row> next_line(Session const& s, Row here) {
 	std::optional<Row> result;
 	for (auto const& r : s.rows) {
-		if (here.id == r.id) continue;
+		if (here.id == r.id || r.layer != here.layer) continue;
 		if (r.start == here.start) return {};
 		if (r.start > here.start && (!result || r.start < result->start)) result = r;
 	}
@@ -241,10 +245,15 @@ Rows move_edge(Session const& s, Row here, std::optional<Row> next, Edge edge, i
 		if (!s.visible(p.start,p.end)) return {};
 	for (auto const& row : s.rows) {
 		if (row.id == here.id || (plan.size() > 1 && row.id == next->id)) continue;
-		if (row.end <= row.start) continue;
+		if (row.layer != here.layer || row.end <= row.start) continue;
 		int lo = edge == Edge::Start ? std::min(cut,here.start) : std::min(cut,here.end);
 		int hi = edge == Edge::Start ? std::max(cut,here.start) :
 		         std::max(cut,edge == Edge::Seam ? next->start : here.end);
+		// A single edge may retreat out of a pre-existing overlap. Only
+		// allow it when the result fully clears that neighbour. Keep the
+		// swept-span check for extensions and all two-line operations.
+		if (edge == Edge::Start && cut > here.start && row.end <= cut) continue;
+		if (edge == Edge::End && cut < here.end && row.start >= cut) continue;
 		if (row.start < hi && row.end > lo) return {};
 		if (edge == Edge::Seam && row.start == next->start) return {};
 	}
@@ -348,13 +357,14 @@ void breath(Session &s, Row here, bool joint = false) {
 		for (wxWindow *w : std::vector<wxWindow*>{mode,list,orig,hear,ok}) w->Disable();
 		note->SetLabel(to_wx("字幕或媒体已变化，请取消并重新打开。"));
 	});
+	d.SetSizer(layout);
 	scan();
 	if (joint && choices.empty()) {
 		s.listeners.clear();
 		hint(c, "没有可安全调整的气口，已保留原来的改动和切点");
 		return;
 	}
-	d.SetSizerAndFit(layout);
+	layout->Fit(&d);
 	d.CenterOnParent();
 	list->SetFocus();
 	int result = d.ShowModal();
@@ -456,9 +466,12 @@ void tap(Session &s) {
 	bool playing = false, preview = false;
 	auto complete = [&] { return take.completed.size() == queue.size(); };
 	auto show_clock = [&] {
-		seek->SetValue(cursor);
+		// Audition borrows the display, never the next tapping position.
+		int shown = preview && audio->IsPlaying() ?
+		            std::clamp(audio->GetPlaybackPosition(),0,s.duration) : cursor;
+		seek->SetValue(shown);
 		clock->SetLabel((preview ? to_wx("试听中") : playing ? to_wx("播放中") : to_wx("暂停")) +
-		                "   " + stamp(cursor) + " / " + stamp(s.duration) +
+		                "   " + stamp(shown) + " / " + stamp(s.duration) +
 		                to_wx("    ·    左右键移动，播放时跳 2 秒，暂停时移 50 毫秒"));
 	};
 	auto show_offset = [&] {
@@ -624,7 +637,10 @@ void tap(Session &s) {
 			if (!audio->IsPlaying() || (s.frames && !video->IsPlaying()) || cursor >= s.duration) pause();
 			else show_clock();
 		}
-		if (preview && !audio->IsPlaying()) pause();
+		if (preview) {
+			if (!audio->IsPlaying()) pause();
+			else show_clock();
+		}
 	},timer.GetId());
 	s.watch([&] {
 		timer.Stop();

@@ -206,6 +206,9 @@ void SubsController::Save(agi::fs::path const& filename, const char *encoding) {
 	if (!writer)
 		throw agi::InvalidInputException("Unknown file type.");
 
+	if (agi::fs::HasExtension(filename, "srt") && !writer->CanSave(context->ass.get()))
+		throw agi::InvalidInputException("SRT 无法保留当前字幕的全部内容，请另存为 ASS。");
+
 	int old_autosaved_commit_id = autosaved_commit_id, old_saved_commit_id = saved_commit_id;
 	try {
 		autosaved_commit_id = saved_commit_id = commit_id;

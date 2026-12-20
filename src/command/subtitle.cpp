@@ -370,7 +370,18 @@ struct subtitle_save final : public Command {
 	CMD_TYPE(COMMAND_VALIDATE)
 
 	void operator()(agi::Context *c) override {
-		save_subtitles(c, c->subsController->CanSave() ? c->subsController->Filename() : "");
+		auto path = c->subsController->Filename();
+		if (c->subsController->CanSave()) return save_subtitles(c, path);
+		if (agi::fs::HasExtension(path, "srt")) {
+			c->videoController->Stop();
+			wxMessageDialog prompt(c->parent,
+				to_wx("当前字幕含有 SRT 无法保留的内容，例如说话人、图层、边距、效果、样式、注释或空行。"
+				      "\n\n另存为 ASS 可以保留这些内容，时间会按 10 毫秒取整。原 SRT 文件保持不变。"),
+				to_wx("SRT 无法完整保存"), wxOK | wxCANCEL | wxICON_INFORMATION);
+			prompt.SetOKCancelLabels(to_wx("另存为 ASS…"), to_wx("取消"));
+			if (prompt.ShowModal() != wxID_OK) return;
+		}
+		save_subtitles(c, "");
 	}
 
 	bool Validate(const agi::Context *c) override {

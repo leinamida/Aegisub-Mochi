@@ -13,12 +13,12 @@ static int cases = 0;
 
 Plan check(std::string marked, int expected_ms, int start = 0, int end = 3200,
            Framerate const& fps = Framerate(), int frames = 0,
-           std::optional<int> frame = std::nullopt) {
+           std::optional<int> frame = std::nullopt, bool ms = false) {
 	auto pos = marked.find('|');
 	assert(pos != std::string::npos);
 	marked.erase(pos, 1);
 	Plan q;
-	auto error = Prepare(marked, pos, start, end, fps, frames, frame, q);
+	auto error = Prepare(marked, pos, start, end, fps, frames, frame, q, ms);
 	if ((expected_ms < 0) != bool(error) || (!error && q.boundary != expected_ms)) {
 		std::cerr << "case " << cases + 1 << " failed: " << marked << " at byte " << pos
 		          << " expected " << expected_ms << ", got " << (error ? error : std::to_string(q.boundary)) << "\n";
@@ -85,5 +85,16 @@ int main() {
 	check("A|B", -1, 0, 300, Framerate{0, 11, 14, 73}, 4, 1);
 	check("A|B", -1, 0, 300, Framerate{0, 33, 33, 73}, 4, 1);
 
+	// The first frame starts at 1040, not 1000. Do not round SRT input.
+	check("A|BCDEFGHIJKL", 1041, 1001, 1450, cfr, 100, {}, true);
+	check("A|B", -1, 1001, 1080, cfr, 100, {}, true);
+	check("A|B", 1021, 1000, 1041, cfr, 100, {}, true);
+	check("A|B", -1, 1001, 1450, cfr, 100, 25, true);
+	check("A|B", 1060, 1001, 1450, cfr, 100, 26, true);
+	check("A|B", 13, 0, 300, Framerate{0, 11, 14, 73}, 4, 1, true);
+	check("A|B", -1, 0, 300, Framerate{0, 33, 33, 73}, 4, 1, true);
+	check("A|B", 334, 303, 364, Framerate(), 0, {}, true);
+	check("A|B", -1, 1001, 1450, cfr, 27, {}, true);
+	check("A|B", -1, 1000, 1001, Framerate(), 0, {}, true);
 	std::cout << cases << " split cases passed\n";
 }

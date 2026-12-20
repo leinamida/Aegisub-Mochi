@@ -165,5 +165,96 @@ void parts_checks(agi::Context *c) {
     check(!r.CanUndo() && r.Collect().size() == 1 && r.Collect().front().label == "时间轴",
           "v2 approval and independent manual mark load without a synthetic undo");
     p->CloseSubtitles();
+    // SRT uses millisecond half-open intervals throughout save and journal projection.
+    for (int gap : {1, 3, 4, 9}) {
+        auto path = dir / ("same-text-gap-" + std::to_string(gap) + ".srt");
+        { std::ofstream out(path); out << "1\n00:00:00,000 --> 00:00:01,505\nHello\n\n2\n"
+                                      << "00:00:01," << 505+gap << " --> 00:00:03,000\nHello\n\n"; }
+        reopen(path);
+        check(s.CanSave() && events.size()==2,"ordinary SRT cues remain directly savable");
+        auto *tailRow = &events.back();
+        c->selectionController->SetSelectionAndActive({tailRow},tailRow);
+        r.Mark(1);
+        s.Save(path);
+        reopen(path);
+        auto todo = r.Collect();
+        check(events.size()==2 && events.front().End.GetMilliseconds()==1505 &&
+              events.back().Start.GetMilliseconds()==1505+gap && todo.size()==1 &&
+              todo.front().serial && todo.front().id==events.back().Id && todo.front().time==1505+gap,
+              "identical SRT text preserves gap and correct mark at "+std::to_string(gap)+" ms");
+    }
+    auto tiny = dir / "tiny-overlap.srt";
+    { std::ofstream out(tiny); out << "1\n00:00:00,501 --> 00:00:01,504\nA\n\n"
+                                   << "2\n00:00:01,501 --> 00:00:02,801\nB\n\n"; }
+    reopen(tiny);
+    events.back().Text="Edited B";
+    c->ass->Commit("tiny SRT edit",AssFile::COMMIT_DIAG_TEXT);
+    s.Save(tiny);
+    reopen(tiny);
+    check(events.size()==3 && events.front().End.GetMilliseconds()==1501 &&
+          events.back().Start.GetMilliseconds()==1504 &&
+          std::next(events.begin())->Text.get()=="Edited B\\NA" && fields(true,false,false) &&
+          r.Collect().front().id==events.back().Id,"three-ms overlap is split with a single real pending edit");
+    auto unsorted = dir / "sub-centisecond-order.srt";
+    { std::ofstream out(unsorted); out << "1\n00:00:00,504 --> 00:00:01,000\nLater\n\n"
+                                       << "2\n00:00:00,501 --> 00:00:01,800\nEarlier\n\n"; }
+    reopen(unsorted);
+    s.Save(unsorted);
+    reopen(unsorted);
+    check(events.size()==3 && events.front().Start.GetMilliseconds()==501 &&
+          events.front().End.GetMilliseconds()==504 && events.front().Text.get()=="Earlier" &&
+          std::next(events.begin())->Text.get()=="Later\\NEarlier" && r.Collect().empty(),
+          "SRT sorting and projection use actual millisecond start order");
+    auto metadata = dir / "attributes-only.srt";
+    std::string source = "1\n00:00:01,000 --> 00:00:02,000\nHello\n\n";
+    std::ofstream(metadata) << source;
+    reopen(metadata);
+    auto& line = events.front();
+    line.Actor="Anna";
+    check(!s.CanSave(),"SRT refuses unsupported actor");
+    line.Actor=""; line.Layer=4;
+    check(!s.CanSave(),"SRT refuses unsupported layer");
+    line.Layer=0; line.Margin[0]=64;
+    check(!s.CanSave(),"SRT refuses unsupported margins");
+    line.Margin[0]=0; line.Effect="scene";
+    check(!s.CanSave(),"SRT refuses unsupported effect");
+    line.Effect=""; line.Text="";
+    check(!s.CanSave(),"SRT will not silently drop an unfilled cue");
+    line.Text="Hello"; line.Comment=true;
+    check(!s.CanSave(),"SRT will not silently drop a comment");
+    line.Comment=false; line.Actor="Anna"; line.Layer=4; line.Margin[0]=64; line.Effect="scene";
+    c->ass->Commit("metadata only",AssFile::COMMIT_DIAG_META);
+    choose(6);
+    r.ConfirmPart(StudioReview::Meta);
+    check(!s.CanSave() && s.IsModified() && r.Collect().empty(),"approval does not make SRT metadata savable");
+    struct CancelFormat final : wxModalDialogHook {
+        bool offered=false;
+        int Enter(wxDialog *d) override {
+            if (auto *msg = dynamic_cast<wxMessageDialog*>(d)) {
+                auto body = msg->GetMessage();
+                offered = body.Contains("SRT") && body.Contains("ASS");
+            }
+            return wxID_CANCEL;
+        }
+    } prompt;
+    prompt.Register();
+    cmd::call("subtitle/save",c);
+    prompt.Unregister();
+    check(prompt.offered && s.IsModified() && s.Filename()==metadata,
+          "SRT Save offers ASS and cancelling keeps the modified document");
+    bool rejected=false;
+    try { s.Save(metadata); } catch (agi::InvalidInputException const&) { rejected=true; }
+    std::ifstream original(metadata);
+    check(rejected && s.IsModified() && std::string(std::istreambuf_iterator<char>(original),{})==source,
+          "direct SRT save rejects incompatible metadata before opening the writer");
+    auto full = dir / "attributes-preserved.ass";
+    s.Save(full);
+    reopen(full);
+    check(events.front().Actor.get()=="Anna" && events.front().Margin[0]==64 &&
+          events.front().Effect.get()=="scene" && events.front().Layer==4 && r.Collect().empty() && r.CanUndo(),
+          "ASS save preserves all fields and their approval");
+    r.Undo();
+    check(fields(false,false,true) && !s.IsModified(),"withdrawal after ASS save restores just metadata review");
+    p->CloseSubtitles();
     log << "REVIEW PARTS PASS" << std::endl;
 }

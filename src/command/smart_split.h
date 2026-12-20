@@ -4,6 +4,7 @@
 #include <libaegisub/ass/dialogue_parser.h>
 #include <libaegisub/character_count.h>
 #include <libaegisub/vfr.h>
+#include "../timing_qc.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -38,12 +39,13 @@ inline bool Inheritable(std::string_view name, bool at_head) {
 // offsets, while timing is weighted by visible grapheme clusters.
 inline const char *Prepare(std::string_view text, size_t pos, int start, int end,
                            agi::vfr::Framerate const& fps, int video_frames,
-                           std::optional<int> frame, Plan& out) {
+                           std::optional<int> frame, Plan& out, bool milliseconds = false) {
 	if (!pos || pos >= text.size()) return "请把光标放在两段正文之间";
 	if ((static_cast<unsigned char>(text[pos]) & 0xc0) == 0x80 ||
 	    agi::IndexOfCharacter(text, agi::CharacterCount(text.substr(0, pos), agi::IGNORE_NONE)) != pos)
 		return "请把光标移到完整字符之间";
-	if (end - start < 20) return "时长不足，两句各需至少 10 毫秒";
+	int const step = milliseconds ? 1 : 10;
+	if (end - start < step * 2) return milliseconds ? "时长不足，两句各需至少 1 毫秒" : "时长不足，两句各需至少 10 毫秒";
 
 	namespace dt = agi::ass::DialogueTokenType;
 	std::string inherited;
@@ -112,30 +114,31 @@ inline const char *Prepare(std::string_view text, size_t pos, int start, int end
 	uint64_t a = agi::CharacterCount(left, ignore), b = agi::CharacterCount(right, ignore);
 	if (!a || !b) return "切点两侧都需要正文";
 
-	// Aegisub stores ASS boundaries in centiseconds. A frame with timestamp
-	// t belongs to [start, end) iff start <= t < end, even for VFR input.
-	int lo = start + 10, hi = end - 10;
-	int target = start + 10 * int(((end - start) / 10 * a + (a + b) / 2) / (a + b));
+	// Preserve the format's precision. The frame at the cut belongs to the
+	// second cue, so the boundary must strictly follow the first visible frame.
+	int lo = start + step, hi = end - step;
+	int target = start + step * int(((end - start) / step * a + (a + b) / 2) / (a + b));
 	if (frame && (!fps.IsLoaded() || video_frames <= 0))
 		return "请先打开视频，暂停在前句最后一帧";
 	if (fps.IsLoaded()) {
-		int first = std::max(0, fps.FrameAtTime(start, agi::vfr::START));
-		int last = fps.FrameAtTime(end, agi::vfr::END);
-		if (video_frames > 0) last = std::min(last, video_frames - 1);
+		auto [first, last] = studio::qc::display(start, end, fps, video_frames);
 		if (first >= last) return "时长不足，两句各需至少显示一帧";
 		if (frame) {
 			if (*frame < first || *frame >= last)
 				return "请停在本句范围内，并给后句至少留一帧";
 			first = *frame;
 			last = *frame + 1;
-			target = (fps.TimeAtFrame(first, agi::vfr::END) + 5) / 10 * 10;
+			target = (fps.TimeAtFrame(first, agi::vfr::END) + step / 2) / step * step;
 		}
-		lo = std::max(lo, fps.TimeAtFrame(first) / 10 * 10 + 10);
-		hi = std::min(hi, fps.TimeAtFrame(last) / 10 * 10);
-		if (lo > hi) return "在 ASS 时间精度下无法拆出两个有效片段";
+		lo = std::max(lo, fps.TimeAtFrame(first) / step * step + step);
+		hi = std::min(hi, fps.TimeAtFrame(last) / step * step);
+		if (lo > hi) return "在当前时间精度下无法拆出两个有效片段";
 	}
 
 	out.boundary = std::clamp(target, lo, hi);
+	if (fps.IsLoaded() && (!studio::qc::display(start, out.boundary, fps, video_frames).count() ||
+	                       !studio::qc::display(out.boundary, end, fps, video_frames).count()))
+		return "切点两侧都需要可见帧";
 	out.first = left;
 	out.second = std::move(inherited);
 	out.second.append(right);

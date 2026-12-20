@@ -62,6 +62,7 @@
 #include <libaegisub/address_of_adaptor.h>
 #include <libaegisub/ass/karaoke.h>
 #include <libaegisub/of_type_adaptor.h>
+#include <libaegisub/fs.h>
 #include <libaegisub/string.h>
 
 #include <algorithm>
@@ -1152,9 +1153,11 @@ void smart_split_line(agi::Context *c, bool at_frame) {
 	auto video = c->project->VideoProvider();
 	std::optional<int> frame;
 	if (at_frame) frame = c->videoController->GetFrameN();
+	bool const ms = agi::fs::HasExtension(c->subsController->Filename(), "srt");
+	auto time = [ms](agi::Time t) { return ms ? t.GetMilliseconds() : int(t); };
 	if (auto error = studio::split::Prepare(line->Text.get(), editor->GetCurrentPos(),
-	        line->Start, line->End, c->project->Timecodes(), video ? video->GetFrameCount() : 0,
-	        frame, plan))
+	        time(line->Start), time(line->End), c->project->Timecodes(), video ? video->GetFrameCount() : 0,
+	        frame, plan, ms))
 		return fail(error);
 
 	// Copy all line-level fields with a fresh ID. Commit the insertion and
@@ -1173,7 +1176,7 @@ void smart_split_line(agi::Context *c, bool at_frame) {
 	c->textSelectionController->SetSelection(plan.caret, plan.caret);
 	editor->SetFocus();
 	c->frame->StatusTimeout(wxString::FromUTF8(at_frame ? "按视频帧拆句 · " : "按可见字数拆句 · ") +
-	                        to_wx(next->Start.GetAssFormatted()), 3000);
+	                        to_wx(next->Start.GetAssFormatted(ms)), 3000);
 }
 
 struct edit_line_move_words final : public validate_sel_nonempty {

@@ -143,6 +143,58 @@ void qc3_checks(agi::Context *c) {
     check(!r.InFlow() && r.Collect().size()==1 && r.Collect()[0].id==second->Id,
           "resolved QC item disappears dynamically and ordinary edit still needs review");
     cmd::call("studio/qc/list",c);
+    auto *fresh = add(9000,9800,"TODO");
+    fresh->Style="NewlyUsed";
+    auto *tag = add(10100,11100,"{\\fnTODOFont}Ready");
+    add(11120,11900,"{\\blurX}Ready");
+    c->ass->Commit("new style and tags",AssFile::COMMIT_DIAG_ADDREM|AssFile::COMMIT_DIAG_FULL);
+    hook.handle=[&](wxDialog *d) {
+        auto *table=bytype<wxListCtrl>(d);
+        auto *box=bytype<wxCheckListBox>(d);
+        auto *filter=bytype<wxChoice>(d);
+        int n=box->FindString("NewlyUsed");
+        check(n>=0 && box->IsChecked(n) && table->GetItemCount()==1 &&
+              table->GetItemText(0)==wxString::Format("%d",fresh->Row+1),
+              "all styles includes newly used styles; font names do not trigger TODO");
+        auto emit=[](wxWindow *w,wxEventType type) {
+            wxCommandEvent event(type,w->GetId());
+            event.SetEventObject(w);
+            w->GetEventHandler()->ProcessEvent(event);
+        };
+        filter->SetStringSelection(u("标签异常"));
+        emit(filter,wxEVT_CHOICE);
+        bool invalid=false, valid=false;
+        for(long i=0;i<table->GetItemCount();++i) {
+            invalid |= table->GetItemText(i)==wxString::Format("%d",tag->Row+2);
+            valid |= table->GetItemText(i)==wxString::Format("%d",tag->Row+1);
+        }
+        check(invalid && !valid,"malformed numeric blur caught; valid font name accepted");
+        filter->SetStringSelection(u("译注占位"));
+        emit(filter,wxEVT_CHOICE);
+        return int(wxID_FORWARD);
+    };
+    cmd::call("studio/qc/list",c);
+    fresh->Style="NewDuringFlow";
+    c->ass->Commit("restyle during QC",AssFile::COMMIT_DIAG_META);
+    check(r.InFlow() && r.CanConfirm(StudioReview::ByFilter),"live QC retains new style in all-styles scope");
+    r.ToggleFlow();
+    hook.handle=[&](wxDialog *d) {
+        auto *b=wxWindow::FindWindowByLabel(u("仅当前"),d);
+        wxCommandEvent event(wxEVT_BUTTON,b->GetId());
+        event.SetEventObject(b);
+        b->GetEventHandler()->ProcessEvent(event);
+        return int(wxID_CANCEL);
+    };
+    cmd::call("studio/qc/list",c);
+    add(7500,8200,"TODO")->Style="Another";
+    c->ass->Commit("another style",AssFile::COMMIT_DIAG_ADDREM);
+    hook.handle=[&](wxDialog *d) {
+        auto *box=bytype<wxCheckListBox>(d);
+        int n=box->FindString("Another");
+        check(n>=0 && !box->IsChecked(n),"explicit style restriction survives new styles");
+        return int(wxID_CANCEL);
+    };
+    cmd::call("studio/qc/list",c);
     hook.Unregister();
     check(pass==3,"all QC dialog actions completed");
     p.CloseVideo();
