@@ -255,6 +255,8 @@ void FrameMain::UpdateTitle() {
 
 #ifndef __WXMAC__
 	newTitle << " - Aegisub " << GetAegisubLongVersionString();
+#else
+    newTitle << wxString::FromUTF8(" · IME 多语版");
 #endif
 
 #if defined(__WXMAC__)

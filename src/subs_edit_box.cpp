@@ -439,7 +439,21 @@ void SubsEditBox::OnKeyDown(wxKeyEvent &event) {
 		hotkey::check("Subtitle Edit Box", c, event);
 }
 
+#if defined(__WXOSX_COCOA__) && defined(WITH_INTERNAL_WXWIDGETS)
+namespace osx::ime { bool is_preedit(wxStyledTextCtrl *ctrl); }
+#endif
+
 void SubsEditBox::OnChange(wxStyledTextEvent &event) {
+#if defined(__WXOSX_COCOA__) && defined(WITH_INTERNAL_WXWIDGETS)
+	// Don't copy tentative pinyin into the grid, other selected lines,
+	// autosaves or undo history. Keep the first undo boundary even if
+	// wxSTC does not send another STARTACTION at commit time.
+	if (osx::ime::is_preedit(edit_ctrl)) {
+		if (event.GetModificationType() & wxSTC_STARTACTION)
+			commit_id = -1;
+		return;
+	}
+#endif
 	if (line && edit_ctrl->GetTextRaw().data() != line->Text.get()) {
 		if (event.GetModificationType() & wxSTC_STARTACTION)
 			commit_id = -1;

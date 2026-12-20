@@ -14,194 +14,109 @@
 //
 // Aegisub Project http://www.aegisub.org/
 
-#import <objc/runtime.h>
-#import <wx/osx/private.h>
-#import <wx/stc/stc.h>
+#import <Cocoa/Cocoa.h>
+#include <wx/stc/stc.h>
+#include <wx/private/textinput.h>
 
-// from src/osx/cocoa/window.mm
-@interface wxNSView : NSView <NSTextInputClient> { }
-@end
+#if !wxCHECK_VERSION(3, 3, 4)
+#error This build requires native wxSTC composition support.
+#endif
 
-@interface IMEState : NSObject
-@property (nonatomic) NSRange markedRange;
-@property (nonatomic) bool undoActive;
-@end
-
-@implementation IMEState
-- (id)init {
-    self = [super init];
-    self.markedRange = NSMakeRange(NSNotFound, 0);
-    self.undoActive = false;
-    return self;
-}
-@end
-
-@interface ScintillaNSView : wxNSView <NSTextInputClient>
-@property (nonatomic, readonly) wxStyledTextCtrl *stc;
-@property (nonatomic, readonly) IMEState *state;
-@end
-
-@implementation ScintillaNSView
-- (Class)superclass {
-    return [wxNSView superclass];
-}
-
-- (wxStyledTextCtrl *)stc {
-    return static_cast<wxStyledTextCtrl *>(wxWidgetImpl::FindFromWXWidget(self)->GetWXPeer());
-}
-
-- (IMEState *)state {
-    return objc_getAssociatedObject(self, [IMEState class]);
-}
-
-- (void)invalidate {
-    self.state.markedRange = NSMakeRange(NSNotFound, 0);
-    [self.inputContext discardMarkedText];
-}
-
-#pragma mark - NSTextInputClient
-
-- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)aRange
-                                                actualRange:(NSRangePointer)actualRange
-{
-    return nil;
-}
-
-- (NSUInteger)characterIndexForPoint:(NSPoint)point {
-    return self.stc->PositionFromPoint(wxPoint(point.x, point.y));
-}
-
-- (BOOL)drawsVerticallyForCharacterAtIndex:(NSUInteger)charIndex {
-    return NO;
-}
-
-- (NSRect)firstRectForCharacterRange:(NSRange)range
-                         actualRange:(NSRangePointer)actualRange
-{
-    auto stc = self.stc;
-    int line = stc->LineFromPosition(range.location);
-    int height = stc->TextHeight(line);
-    auto pt = stc->PointFromPosition(range.location);
-
-    int width = 0;
-    if (range.length > 0) {
-        // If the end of the range is on the next line, the range should be
-        // truncated to the current line and actualRange should be set to the
-        // truncated range
-        int end_line = stc->LineFromPosition(range.location + range.length);
-        if (end_line > line) {
-            range.length = stc->PositionFromLine(line + 1) - 1 - range.location;
-            *actualRange = range;
-        }
-
-        auto end_pt = stc->PointFromPosition(range.location + range.length);
-        width = end_pt.x - pt.x;
-    }
-
-    auto rect = NSMakeRect(pt.x, pt.y, width, height);
-    rect = [self convertRect:rect toView:nil];
-    return [self.window convertRectToScreen:rect];
-}
-
-- (BOOL)hasMarkedText {
-    return self.state.markedRange.length > 0;
-}
-
-- (void)insertText:(id)str replacementRange:(NSRange)replacementRange {
-    [self unmarkText];
-    [super insertText:str replacementRange:replacementRange];
-}
-
-- (NSRange)markedRange {
-    return self.state.markedRange;
-}
-
-- (NSRange)selectedRange {
-    long from = 0, to = 0;
-    self.stc->GetSelection(&from, &to);
-    return NSMakeRange(from, to - from);
-}
-
-- (void)setMarkedText:(id)str
-        selectedRange:(NSRange)range
-     replacementRange:(NSRange)replacementRange
-{
-    if ([str isKindOfClass:[NSAttributedString class]])
-        str = [str string];
-
-    auto stc = self.stc;
-    auto state = self.state;
-
-    int pos = stc->GetInsertionPoint();
-    if (state.markedRange.length > 0) {
-        pos = state.markedRange.location;
-        stc->DeleteRange(pos, state.markedRange.length);
-        stc->SetSelection(pos, pos);
-    } else {
-        state.undoActive = stc->GetUndoCollection();
-        if (state.undoActive)
-            stc->SetUndoCollection(false);
-    }
-
-    auto utf8 = [str UTF8String];
-    auto utf8len = strlen(utf8);
-    stc->AddTextRaw(utf8, utf8len);
-
-    state.markedRange = NSMakeRange(pos, utf8len);
-
-    stc->SetIndicatorCurrent(1);
-    stc->IndicatorFillRange(pos, utf8len);
-
-    // Re-enable undo if we got a zero-length string as that means we're done
-    if (!utf8len && state.undoActive)
-        stc->SetUndoCollection(true);
-    else {
-        int start = pos;
-        // Range is in utf-16 code units
-        if (range.location > 0)
-            start += [[str substringToIndex:range.location] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-        int length = [[str substringWithRange:range] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-        stc->SetSelection(start, start + length);
-    }
-}
-
-- (void)unmarkText {
-    auto state = self.state;
-    if (state.markedRange.length > 0) {
-        self.stc->DeleteRange(state.markedRange.location, state.markedRange.length);
-        state.markedRange = NSMakeRange(NSNotFound, 0);
-        if (state.undoActive)
-            self.stc->SetUndoCollection(true);
-    }
-}
-
-- (NSArray *)validAttributesForMarkedText {
-    return @[];
-}
-@end
+// Provided by the matching wxWidgets Cocoa patch.
+void wxOSXEnablePinyinBacktrack(NSView*);
 
 namespace osx { namespace ime {
 void inject(wxStyledTextCtrl *ctrl) {
-    id view = (id)ctrl->GetHandle();
-    object_setClass(view, [ScintillaNSView class]);
-
-    auto state = [IMEState new];
-    objc_setAssociatedObject(view, [IMEState class], state,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [state release];
+    // wxSTC manages tentative text using its own undo history. Let the
+    // original Cocoa view handle UTF-16 ranges and consume handled keys.
+    ctrl->SetUndoCollection(true);
+    ctrl->SetIMEInteraction(wxSTC_IME_INLINE);
+    wxOSXEnablePinyinBacktrack(ctrl->GetHandle());
 }
 
-void invalidate(wxStyledTextCtrl *ctrl) {
-    [(ScintillaNSView *)ctrl->GetHandle() invalidate];
+void invalidate(wxStyledTextCtrl *) {
+    // SCI_SETTEXT cancels the native composition before replacing a line.
 }
 
-bool process_key_event(wxStyledTextCtrl *ctrl, wxKeyEvent &evt) {
-    if (evt.GetModifiers() != 0) return false;
-    if (evt.GetKeyCode() != WXK_RETURN && evt.GetKeyCode() != WXK_TAB) return false;
-    if (![(ScintillaNSView *)ctrl->GetHandle() hasMarkedText]) return false;
+// During SCN_MODIFIED the marked length may still be zero while wxSTC
+// is inserting the tentative characters. The composition flag spans the
+// entire insertion and rollback, and is cleared before the final result.
+bool is_preedit(wxStyledTextCtrl *ctrl) {
+    auto client = wxFindTextInputClient(ctrl);
+    return client && client->HasActiveComposition();
+}
 
-    evt.Skip();
+// Explicit recovery for an unfinished Chinese phrase. An apparent suffix
+// could be intentional, so never infer a deletion from arrow counts or
+// the pronunciation of a candidate. Only the *current marked range* can
+// be replaced, and only in response to the user's dedicated command.
+static bool accept_han_prefix(wxStyledTextCtrl *ctrl, NSString *source) {
+    if (![source isEqualToString:@"com.apple.inputmethod.SCIM.ITABC"] ||
+        ctrl->GetReadOnly()) return false;
+    auto client = wxFindTextInputClient(ctrl);
+    if (!client || !client->HasMarkedText()) return false;
+    id<NSTextInputClient> view = (id<NSTextInputClient>)ctrl->GetHandle();
+    NSRange mark = [view markedRange], sel = [view selectedRange];
+    if (mark.location == NSNotFound || !mark.length ||
+        sel.location == NSNotFound || sel.location < mark.location ||
+        NSMaxRange(sel) > NSMaxRange(mark)) return false;
+    NSRange actual = NSMakeRange(NSNotFound, 0);
+    NSString *text = [[view attributedSubstringForProposedRange:mark
+                                                   actualRange:&actual] string];
+    if (!text || !NSEqualRanges(mark, actual)) return false;
+    NSRange han = [text rangeOfString:@"^\\p{Han}+(?=[a-z]+\\z)"
+                             options:NSRegularExpressionSearch];
+    if (han.location != 0 || han.length == 0) return false;
+    NSString *chosen = [text substringWithRange:han];
+    // wxSTC rolls back the entire tentative transaction before inserting
+    // the confirmed text. Never apply a byte count as a UTF-16 range.
+    if (!client->InsertText(wxString::FromUTF8([chosen UTF8String]),
+                            wxTextInputClient::NoPosition, 0)) return false;
+    wxResetTextInput(ctrl);
     return true;
 }
 
+// A second plain Left at the first Japanese clause can start a new
+// replacement over already committed text. The selection may cover the
+// entire first clause. Compare Cocoa positions in UTF-16, not UTF-8.
+static bool at_composition_edge(id<NSTextInputClient> view, NSString *source, int key) {
+    if (![source isEqualToString:@"com.apple.inputmethod.Japanese"] &&
+        !([source hasPrefix:@"com.apple.inputmethod.Kotoeri."] &&
+          [source hasSuffix:@".Japanese"])) return false;
+    const NSRange mark = [view markedRange], sel = [view selectedRange];
+    if (!mark.length || mark.location == NSNotFound ||
+        sel.location == NSNotFound || sel.location < mark.location ||
+        sel.location - mark.location > mark.length ||
+        sel.length > mark.length - (sel.location - mark.location)) return false;
+    if (key == WXK_LEFT)
+        return mark.location > 0 && sel.location == mark.location;
+    return key == WXK_RIGHT && sel.location - mark.location == mark.length;
+}
+
+bool process_key_event(wxStyledTextCtrl *ctrl, wxKeyEvent &event) {
+    if (event.GetEventType() != wxEVT_CHAR_HOOK || !ctrl->HasFocus())
+        return false;
+    id<NSTextInputClient> view = (id<NSTextInputClient>)ctrl->GetHandle();
+    if (![view hasMarkedText]) return false;
+    if (event.GetModifiers() == wxMOD_NONE &&
+        (event.GetKeyCode() == WXK_LEFT || event.GetKeyCode() == WXK_RIGHT) &&
+        at_composition_edge(view, [[ctrl->GetHandle() inputContext] selectedKeyboardInputSource],
+                            event.GetKeyCode())) {
+        // Consume before DoAllowNextEvent(), leaving the IME transaction
+        // intact. Moving within the marked clauses stays native.
+        event.Skip(false);
+        return true;
+    }
+    if (event.GetKeyCode() == WXK_RETURN && event.GetModifiers() == wxMOD_CMD &&
+        accept_han_prefix(ctrl, [[ctrl->GetHandle() inputContext] selectedKeyboardInputSource])) {
+        event.Skip(false);
+        return true;
+    }
+    if (event.CmdDown() || event.RawControlDown()) return false;
+    // Keep parent subtitle shortcuts out of the way without swallowing
+    // the native key event needed by the input method.
+    event.DoAllowNextEvent();
+    event.Skip(false);
+    return true;
+}
 } }

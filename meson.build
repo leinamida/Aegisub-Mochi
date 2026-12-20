@@ -202,13 +202,20 @@ use_bundled_wx = force_all_fallbacks or force_fallback_for.contains('wxWidgets')
 if not use_bundled_wx
     wx_dep = dependency('wxWidgets', version: '>=' + get_option('wx_version'),
                         required: false,
-                        modules: ['std', 'stc', 'gl'])
+                        modules: host_machine.system() == 'darwin' ? ['std', 'stc'] : ['std', 'stc', 'gl'])
     use_bundled_wx = not wx_dep.found()
 endif
 
 if not use_bundled_wx
-    deps += wx_dep
-    wx_defines_dep = wx_dep
+    wx_defines_dep = wx_dep.partial_dependency(compile_args: true, includes: true)
+    if host_machine.system() == 'darwin'
+        assert(wx_dep.version().version_compare('>=3.4.0'))
+        conf.set('WITH_INTERNAL_WXWIDGETS', 1)
+        mono_flags = run_command(find_program('python3'), meson.project_source_root() / 'tools' / 'wx-ime-flags.py', check: true).stdout().strip().split('\n')
+        deps += [wx_defines_dep, declare_dependency(link_args: mono_flags)]
+    else
+        deps += wx_dep
+    endif
 else
     wx_libpng = 'sys'
     if libass_dep.type_name() == 'internal'

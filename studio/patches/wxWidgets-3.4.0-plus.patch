@@ -1,0 +1,310 @@
+--- a/src/osx/cocoa/window.mm
++++ b/src/osx/cocoa/window.mm
+@@ -1027,6 +1027,169 @@
+ // text input client interface;
+ // other controls retain the existing insertText: behaviour.
+ 
++// Apple and Sogou Pinyin can go left by a syllable but right by one letter.
++// The application opts in on each editor separately. Never change the
++// system input source, inject system events or rewrite committed text.
++static char wxPinyinHistoryKey;
++
++void wxOSXEnablePinyinBacktrack(NSView* view)
++{
++    objc_setAssociatedObject(view, &wxPinyinHistoryKey,
++                             [NSMutableArray array], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++static NSMutableArray* wxPinyinHistory(NSView* view)
++{
++    return (NSMutableArray*)objc_getAssociatedObject(view, &wxPinyinHistoryKey);
++}
++
++static bool wxIsSogouPinyin(NSString* source)
++{
++    return [source isEqualToString:@"com.sogou.inputmethod.sogou.pinyin"];
++}
++
++static bool wxIsSupportedPinyin(NSString* source)
++{
++    return [source isEqualToString:@"com.apple.inputmethod.SCIM.ITABC"] ||
++           wxIsSogouPinyin(source);
++}
++
++// Sogou uses an apostrophe where Apple Pinyin shows a space.
++static bool wxPinyinSeparator(unichar ch, bool sogou)
++{
++    return ch == ' ' || (sogou && (ch == 0x27 || ch == 0x2019));
++}
++
++static bool wxPinyinLetter(unichar ch)
++{
++    return (ch >= 'a' && ch <= 'z') || ch == 0x00fc;
++}
++
++struct wxPinyinPosition
++{
++    NSString* letters = nil;
++    bool sogou = false;
++    NSUInteger start = 0;
++    NSUInteger pos = 0;
++
++    bool Read(NSView* view)
++    {
++        if ( [[view window] firstResponder] != view )
++            return false;
++        NSString* source = [[view inputContext] selectedKeyboardInputSource];
++        if ( !wxIsSupportedPinyin(source) )
++            return false;
++        sogou = wxIsSogouPinyin(source);
++
++        id<NSTextInputClient> input = (id<NSTextInputClient>)view;
++        if ( ![input hasMarkedText] )
++            return false;
++        const NSRange mark = [input markedRange];
++        const NSRange caret = [input selectedRange];
++        if ( mark.location == NSNotFound || !mark.length || mark.length > 512 ||
++             caret.length || caret.location < mark.location ||
++             caret.location > NSMaxRange(mark) )
++            return false;
++
++        NSRange actual = NSMakeRange(NSNotFound, 0);
++        NSString* text = [[input attributedSubstringForProposedRange:mark
++                                                        actualRange:&actual] string];
++        if ( !NSEqualRanges(actual, mark) || [text length] != mark.length )
++            return false;
++
++        // Segment separators can appear or disappear as the caret moves.
++        // Count only input letters, never bytes or inter-syllable spaces.
++        NSMutableString* raw = [NSMutableString stringWithCapacity:mark.length];
++        start = mark.location;
++        pos = 0;
++        for ( NSUInteger i = 0; i < mark.length; ++i )
++        {
++            unichar ch = [text characterAtIndex:i];
++            if ( wxPinyinSeparator(ch, sogou) )
++                continue;
++            if ( ch == 0x00fc )
++                ch = 'v';
++            if ( !wxPinyinLetter(ch) )
++                return false; // mixed text, punctuation or partial conversion
++            [raw appendFormat:@"%C", ch];
++            if ( i < caret.location - mark.location )
++                ++pos;
++        }
++        letters = raw;
++        return [letters length] > 0;
++    }
++
++    bool SameText(const wxPinyinPosition& other) const
++    {
++        return other.start == start && other.sogou == sogou &&
++               [letters isEqualToString:other.letters];
++    }
++};
++
++// Returns true if the original event was already passed to AppKit.
++static bool wxPinyinInterpretArrow(NSView* view, NSEvent* event, const wxKeyEvent& key)
++{
++    NSMutableArray* history = wxPinyinHistory(view);
++    if ( !history )
++        return false;
++
++    const bool left = key.GetKeyCode() == WXK_LEFT;
++    wxPinyinPosition before;
++    if ( key.GetModifiers() != wxMOD_NONE ||
++         (!left && key.GetKeyCode() != WXK_RIGHT) ||
++         (!left && ![history count]) || !before.Read(view) )
++    {
++        [history removeAllObjects];
++        return false;
++    }
++
++    // Each step stores the marked start, unchanged letters, destination
++    // of Left and its origin. A second Left needs its own return point.
++    NSArray* step = [history lastObject];
++    if ( step && ([step[0] unsignedIntegerValue] != before.start ||
++                   ![step[1] isEqualToString:before.letters] ||
++                   [step[2] unsignedIntegerValue] != before.pos ||
++                   [step[4] boolValue] != before.sogou) )
++    {
++        [history removeAllObjects];
++        step = nil;
++    }
++    if ( !left && !step )
++        return false;
++
++    const NSUInteger target = left ? 0 : [step[3] unsignedIntegerValue];
++    const NSUInteger depth = [history count];
++    NSArray* keys = @[event];
++    NSUInteger previous = before.pos;
++    for ( unsigned n = 0; n < 8; ++n )
++    {
++        [view interpretKeyEvents:keys];
++        wxPinyinPosition after;
++        if ( [history count] != depth || !after.Read(view) || !before.SameText(after) )
++            break;
++        if ( left )
++        {
++            if ( after.pos < before.pos && before.pos - after.pos <= 8 )
++                [history addObject:@[@(before.start),before.letters,@(after.pos),@(before.pos),@(before.sogou)]];
++            else if ( after.pos != before.pos )
++                [history removeAllObjects];
++            return true;
++        }
++        if ( after.pos == target )
++        {
++            [history removeLastObject];
++            return true;
++        }
++        // Only continue a rightward step when the native IME itself made
++        // a single letter of progress. Do not chase a changed composition.
++        if ( after.pos != previous + 1 || after.pos > target )
++            break;
++        previous = after.pos;
++    }
++    [history removeAllObjects];
++    return true;
++}
++
+ @implementation wxNSView(TextInput)
+ 
+ void wxOSX_insertText(NSView* self, SEL _cmd, NSString* text);
+@@ -1044,11 +1207,51 @@
+     return client && client->IsTextInputEnabled() ? client : nullptr;
+ }
+ 
+-static void wxOSXEndTextInput(NSView* view)
+-{
++// Only discard unconverted phonetic input on opted-in subtitle views.
++// Never trim a suffix of the document or a mixed / selected candidate.
++// Focus may already be changing, so don't require firstResponder here.
++static bool wxPendingSogouSpelling(NSView* view, wxTextInputClient* client)
++{
++    if ( !wxPinyinHistory(view) ||
++         !wxIsSogouPinyin([[view inputContext] selectedKeyboardInputSource]) )
++        return false;
++    long from, len, start, size;
++    wxString text;
++    if ( !client->GetMarkedTextRange(&from, &len) || from < 0 ||
++         len < 1 || len > 512 ||
++         !client->GetTextInRange(from, len, &text, &start, &size) ||
++         start != from || size != len )
++        return false;
++    bool letter = false;
++    for ( auto c : text )
++    {
++        const auto ch = c.GetValue();
++        if ( ch > 0xffff )
++            return false;
++        if ( wxPinyinSeparator(ch, true) )
++            continue;
++        if ( !wxPinyinLetter(ch) )
++            return false;
++        letter = true;
++    }
++    return letter;
++}
++
++static void wxOSXEndTextInput(NSView* view, bool movingFocusOrCaret = false)
++{
++    [wxPinyinHistory(view) removeAllObjects];
+     wxTextInputClient* const client = wxOSXGetTextInputClient(view);
+     if ( !client || !client->HasMarkedText() )
+         return;
++
++    if ( movingFocusOrCaret && wxPendingSogouSpelling(view, client) )
++    {
++        // Mirror the order used for an editor reset. UnmarkText() would
++        // otherwise commit raw, unselected letters into the subtitle.
++        client->CancelComposition();
++        [[view inputContext] discardMarkedText];
++        return;
++    }
+ 
+     // Stop the input manager from referring to the old marked range, then
+     // commit the displayed tentative text before focus or selection moves.
+@@ -1059,6 +1262,7 @@
+ void wxResetTextInput(wxWindow* window)
+ {
+     NSView* const view = window->GetHandle();
++    [wxPinyinHistory(view) removeAllObjects];
+     [[view inputContext] discardMarkedText];
+ }
+ 
+@@ -1098,6 +1302,7 @@
+ 
+ - (void)insertText:(id)aString replacementRange:(NSRange)replacementRange
+ {
++    [wxPinyinHistory(self) removeAllObjects];
+     NSString* const text = wxOSXGetTextInputString(aString);
+     wxTextInputClient* const client = wxOSXGetTextInputClient(self);
+     if ( client &&
+@@ -1151,6 +1356,7 @@
+ 
+ - (void)unmarkText
+ {
++    [wxPinyinHistory(self) removeAllObjects];
+     wxTextInputClient* const client = wxOSXGetTextInputClient(self);
+     if ( client )
+         client->UnmarkText();
+@@ -1368,7 +1574,7 @@
+              type == NSRightMouseDown ||
+              type == NSOtherMouseDown )
+         {
+-            wxOSXEndTextInput(self);
++            wxOSXEndTextInput(self, type == NSLeftMouseDown);
+         }
+ 
+         impl->mouseEvent(event, self, _cmd);
+@@ -2743,7 +2949,7 @@
+ 
+ bool wxWidgetCocoaImpl::resignFirstResponder(WXWidget slf, void *_cmd)
+ {
+-    wxOSXEndTextInput(static_cast<NSView*>(slf));
++    wxOSXEndTextInput(static_cast<NSView*>(slf), true);
+ 
+     wxOSX_FocusHandlerPtr superimpl = (wxOSX_FocusHandlerPtr) [[slf superclass] instanceMethodForSelector:(SEL)_cmd];
+     BOOL r = superimpl(slf, (SEL)_cmd);
+@@ -4482,6 +4688,11 @@
+     // changed by SetupKeyEvent() so it can be wxEVT_KEY_UP too by now).
+     if ( wxevent.GetEventType() == wxEVT_KEY_DOWN )
+     {
++        // Reset even when the application handles a shortcut in CHAR_HOOK.
++        if ( wxevent.GetModifiers() != wxMOD_NONE ||
++             (wxevent.GetKeyCode() != WXK_LEFT && wxevent.GetKeyCode() != WXK_RIGHT) )
++            [wxPinyinHistory(m_osxView) removeAllObjects];
++
+         wxKeyEvent eventHook(wxEVT_CHAR_HOOK, wxevent);
+         if ( GetWXPeer()->OSXHandleKeyEvent(eventHook)
+                 && !eventHook.IsNextEventAllowed() )
+@@ -4506,11 +4717,28 @@
+ 
+         if ( [m_osxView isKindOfClass:[NSScrollView class] ] )
+             [[(NSScrollView*)m_osxView documentView] interpretKeyEvents:[NSArray arrayWithObject:event]];
+-        else
++        else if ( !wxPinyinInterpretArrow(m_osxView, event, wxevent) )
+             [m_osxView interpretKeyEvents:[NSArray arrayWithObject:event]];
+ 
+         if ( IsInNativeKeyDown() && !WasKeyDownSent())
+         {
++            // A candidate or segment change can consume an arrow without
++            // changing the marked string. Emulating another key-down in
++            // that case also moves the editor caret. Explicit commands,
++            // ordinary text, modified shortcuts and other IMEs are unchanged.
++            if ( wxevent.GetModifiers() == wxMOD_NONE &&
++                 (wxevent.GetKeyCode() == WXK_LEFT ||
++                  wxevent.GetKeyCode() == WXK_RIGHT) )
++            {
++                wxTextInputClient* const client = wxOSXGetTextInputClient(m_osxView);
++                if ( client && client->HasMarkedText() &&
++                     wxIsSupportedPinyin([[m_osxView inputContext] selectedKeyboardInputSource]) )
++                {
++                    SetKeyDownSent();
++                    return true;
++                }
++            }
++
+             wxLogTrace(TRACE_KEYS, "Emulating missing key down event");
+ 
+             wxKeyEvent wxevt(wxEVT_KEY_DOWN);
