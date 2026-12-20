@@ -29,20 +29,30 @@
 
 #include "ass_dialogue.h"
 #include "ass_file.h"
+#include "async_video_provider.h"
+#include "audio_controller.h"
 #include "audio_marker.h"
 #include "audio_rendering_style.h"
+#include "audio_studio.h"
 #include "audio_timing.h"
 #include "command/command.h"
+#include "frame_main.h"
 #include "include/aegisub/context.h"
 #include "options.h"
 #include "pen.h"
+#include "project.h"
 #include "selection_controller.h"
+#include "text_selection_controller.h"
 #include "utils.h"
+#include "video_controller.h"
 
 #include <algorithm>
 #include <list>
 
 #include <libaegisub/ass/time.h>
+#include <libaegisub/audio/provider.h>
+#include <libaegisub/character_count.h>
+#include <libaegisub/vfr.h>
 
 #include <boost/range/algorithm.hpp>
 
@@ -50,6 +60,79 @@
 
 namespace {
 class TimeableLine;
+
+void hint(agi::Context *c, const char *message) {
+	if (c->frame) c->frame->StatusTimeout(wxString::FromUTF8(message), 2500);
+}
+
+// A linked cut is a pair of dialogue boundaries, not every marker at that
+// timestamp. Compare time independently of event order, without sorting the file.
+struct Cut {
+	AssDialogue *first = nullptr, *second = nullptr;
+	explicit operator bool() const { return first && second; }
+};
+
+bool crosses_third_line(agi::Context *c, Cut cut, int ms) {
+	// A separate overlap at the far end of one sentence can be intentional.
+	// Only protect the swept interval and ambiguous equal starts.
+	int lo = std::min<int>(ms, cut.first->End);
+	int hi = std::max<int>(ms, cut.second->Start);
+	for (auto &other : c->ass->Events) {
+		if (&other == cut.first || &other == cut.second || other.Comment || other.Style != cut.first->Style)
+			continue;
+		if (other.Start == cut.first->Start || other.Start == cut.second->Start ||
+		    (other.Start <= hi && other.End > lo)) return true;
+	}
+	return false;
+}
+
+Cut find_cut(agi::Context *c, bool at_start) {
+	auto *line = c->selectionController->GetActiveLine();
+	auto const& selected = c->selectionController->GetSelectedSet();
+	if (!line || line->Comment || line->End <= line->Start ||
+	    selected.size() != 1 || !selected.count(line)) return {};
+	AssDialogue *peer = nullptr;
+	for (auto &other : c->ass->Events) {
+		if (&other == line || other.Comment || other.Style != line->Style) continue;
+		if (at_start ? other.Start >= line->Start : other.Start <= line->Start) continue;
+		if (!peer || (at_start ? other.Start > peer->Start : other.Start < peer->Start))
+			peer = &other;
+	}
+	if (!peer || peer->Layer != line->Layer || peer->End <= peer->Start) return {};
+	Cut cut = at_start ? Cut{peer, line} : Cut{line, peer};
+	int gap = cut.second->Start - cut.first->End;
+	if (gap < 0 || gap > 100) return {};
+	if (crosses_third_line(c, cut, cut.first->End)) return {};
+	return cut;
+}
+
+bool valid_cut(agi::Context *c, Cut cut, int ms) {
+	if (ms <= cut.first->Start || ms >= cut.second->End) return false;
+	if (crosses_third_line(c, cut, ms)) return false;
+	auto const& fps = c->project->Timecodes();
+	if (!fps.IsLoaded()) return true;
+	auto *video = c->project->VideoProvider();
+	int last = fps.FrameAtTime(cut.second->End, agi::vfr::END);
+	if (video) last = std::min(last, video->GetFrameCount() - 1);
+	return fps.FrameAtTime(cut.first->Start, agi::vfr::START) <= fps.FrameAtTime(ms, agi::vfr::END)
+	    && fps.FrameAtTime(ms, agi::vfr::START) <= last;
+}
+
+bool can_link(agi::Context *c) {
+	if (!OPT_GET("Audio/Auto/Commit")->GetBool() ||
+	    studio::audio::HasPending(c->audioController->GetTimingController())) {
+		hint(c, "请先提交手动时间并启用自动提交，再使用双句联动");
+		return false;
+	}
+	auto *editor = c->textSelectionController->GetControl();
+	if (editor && osx::ime::is_preedit(editor)) {
+		hint(c, "请先确认或取消正在输入的文字");
+		return false;
+	}
+	return true;
+}
+
+constexpr auto no_cut = "请单选两句中靠近切点的一句。两句需同样式、同层、无重叠且间隔不超过 100 毫秒";
 
 /// @class DialogueTimingMarker
 /// @brief AudioMarker implementation for AudioTimingControllerDialogue
@@ -330,6 +413,16 @@ class AudioTimingControllerDialogue final : public AudioTimingController, privat
 	/// Last Alt-drag anchor. Only OnMarkerDrag can opt into relative movement.
 	int clicked_ms = INT_MIN;
 
+	// A drag keeps stable IDs. Its first and last writes must not coalesce
+	// with edits on either side of that gesture.
+	struct Gesture {
+		int first = -1, second = -1, amend = -1, preview = -1;
+		bool active = false, at_start = false;
+	} drag;
+	bool inherited_empty = false;
+	const agi::OptionValue *show_labels = OPT_GET("Studio/Labels");
+	const agi::OptionValue *style_snap = OPT_GET("Studio/Style Snap");
+
 	/// Autocommit option
 	const agi::OptionValue *auto_commit = OPT_GET("Audio/Auto/Commit");
 	const agi::OptionValue *inactive_line_mode = OPT_GET("Audio/Inactive Lines Display Mode");
@@ -391,7 +484,9 @@ public:
 
 	// AudioTimingController interface
 	void GetRenderingStyles(AudioRenderingStyleRanges &ranges) const override;
-	void GetLabels(TimeRange const&, std::vector<AudioLabel> &) const override { }
+	void GetLabels(TimeRange const&, std::vector<AudioLabel> &) const override;
+	bool HasPending();
+	void FinishDrag();
 	void Next(NextMode mode) override;
 	void Prev() override;
 	void Revert() override;
@@ -430,6 +525,7 @@ AudioTimingControllerDialogue::AudioTimingControllerDialogue(agi::Context *c)
 	BindConnection(keyframes_provider.AddMarkerMovedListener([this]{ AnnounceMarkerMoved(); }));
 	BindConnection(video_position_provider.AddMarkerMovedListener([this]{ AnnounceMarkerMoved(); }));
 	BindConnection(seconds_provider.AddMarkerMovedListener([this]{ AnnounceMarkerMoved(); }));
+	BindConnection(OPT_SUB("Studio/Labels", [this]{ AnnounceLabelChanged(); }));
 
 	Revert();
 }
@@ -462,6 +558,44 @@ void AudioTimingControllerDialogue::OnFileChanged(int type) {
 		Revert();
 	else if (type & AssFile::COMMIT_DIAG_ADDREM)
 		RegenerateInactiveLines();
+	if (type & (AssFile::COMMIT_DIAG_TEXT | AssFile::COMMIT_DIAG_META | AssFile::COMMIT_ORDER))
+		AnnounceLabelChanged();
+}
+
+bool AudioTimingControllerDialogue::HasPending() {
+	if (modified_lines.empty()) return false;
+	auto pending = [&](TimeableLine &row) {
+		auto *line = row.GetLine();
+		if (!line || !modified_lines.count(&row)) return false;
+		if (&row == &active_line && inherited_empty) return false;
+		return agi::Time(*row.GetLeftMarker()) != line->Start || agi::Time(*row.GetRightMarker()) != line->End;
+	};
+	return pending(active_line) || std::any_of(selected_lines.begin(), selected_lines.end(), pending) ||
+	       std::any_of(inactive_lines.begin(), inactive_lines.end(), pending);
+}
+
+void AudioTimingControllerDialogue::GetLabels(TimeRange const& range, std::vector<AudioLabel>& out) const {
+	auto *current = active_line.GetLine();
+	if (!show_labels->GetBool() || !current || current->Comment) return;
+	auto append = [&](AssDialogue const& line, TimeRange times, bool active) {
+		if (times.length() <= 0 || !range.overlaps(times)) return;
+		if (std::any_of(out.begin(), out.end(), [&](auto const& v) { return times.overlaps(v.range); })) return;
+		auto raw = line.GetStrippedText();
+		auto limit = agi::IndexOfCharacter(raw, 36);
+		auto text = wxString::FromUTF8(raw.data(), limit);
+		text.Replace("\\N", " ");
+		text.Replace("\\n", " ");
+		text.Replace("\\h", " ");
+		if (limit < raw.size()) text += wxString::FromUTF8("…");
+		auto prefix = active ? wxString::FromUTF8("▶ ") : wxString();
+		out.push_back({prefix + wxString::Format("#%d  ", line.Row + 1) + text, times});
+	};
+	append(*current, active_line, true);
+	for (auto const& line : context->ass->Events) {
+		if (&line == current || line.Comment || line.Style != current->Style || line.End <= line.Start)
+			continue;
+		append(line, {line.Start, line.End}, false);
+	}
 }
 
 void AudioTimingControllerDialogue::GetRenderingStyles(AudioRenderingStyleRanges &ranges) const
@@ -492,6 +626,7 @@ void AudioTimingControllerDialogue::Next(NextMode mode)
 		active_line.GetRightMarker()->SetPosition(new_end_ms + default_duration);
 		active_line.GetLeftMarker()->SetPosition(new_end_ms);
 		boost::sort(markers, marker_ptr_cmp());
+		inherited_empty = false;
 		modified_lines.insert(&active_line);
 		UpdateSelection();
 	}
@@ -530,6 +665,8 @@ void AudioTimingControllerDialogue::DoCommit(bool user_triggered)
 void AudioTimingControllerDialogue::Revert()
 {
 	commit_id = -1;
+	drag = {};
+	inherited_empty = false;
 
 	if (AssDialogue *line = context->selectionController->GetActiveLine())
 	{
@@ -542,6 +679,7 @@ void AudioTimingControllerDialogue::Revert()
 		}
 		else
 		{
+			inherited_empty = true;
 			modified_lines.insert(&active_line);
 		}
 	}
@@ -588,6 +726,9 @@ std::vector<AudioMarker*> AudioTimingControllerDialogue::OnLeftClick(int ms, boo
 	std::vector<AudioMarker*> ret;
 
 	clicked_ms = INT_MIN;
+	drag = {};
+	drag.active = true;
+	commit_id = -1;
 	if (alt_down)
 	{
 		clicked_ms = ms;
@@ -618,6 +759,24 @@ std::vector<AudioMarker*> AudioTimingControllerDialogue::OnLeftClick(int ms, boo
 
 	DialogueTimingMarker *clicked = dist_l <= dist_r ? left : right;
 
+	if (!ctrl_down && OPT_GET("Studio/Link")->GetBool()) {
+		if (!can_link(context)) return {};
+		auto cut = find_cut(context, clicked == left);
+		if (!cut) {
+			hint(context, no_cut);
+			return {};
+		}
+		drag.first = cut.first->Id;
+		drag.second = cut.second->Id;
+		drag.at_start = clicked == left;
+		if (context->frame)
+			context->frame->StatusTimeout(wxString::Format(wxString::FromUTF8("联动第 %d 行与第 %d 行"),
+				cut.first->Row + 1, cut.second->Row + 1), 3000);
+		// Return only the stable active marker. The peer may have no marker at
+		// all if the user hides inactive subtitles in the audio view.
+		return {clicked};
+	}
+
 	if (ctrl_down)
 	{
 		// The use of GetPosition here is important, as otherwise it'll start
@@ -640,6 +799,9 @@ std::vector<AudioMarker*> AudioTimingControllerDialogue::OnLeftClick(int ms, boo
 std::vector<AudioMarker*> AudioTimingControllerDialogue::OnRightClick(int ms, bool, int, int snap_range)
 {
 	clicked_ms = INT_MIN;
+	drag = {};
+	drag.active = true;
+	commit_id = -1;
 	std::vector<AudioMarker*> ret = GetRightMarkers();
 	SetMarkers(ret, ms, snap_range);
 	return ret;
@@ -647,7 +809,61 @@ std::vector<AudioMarker*> AudioTimingControllerDialogue::OnRightClick(int ms, bo
 
 void AudioTimingControllerDialogue::OnMarkerDrag(std::vector<AudioMarker*> const& markers, int new_position, int snap_range)
 {
+	if (!drag.active || markers.empty()) return;
+	if (drag.first >= 0) {
+		if (!OPT_GET("Studio/Link")->GetBool() || !can_link(context)) return;
+		auto cut = find_cut(context, drag.at_start);
+		if (!cut || cut.first->Id != drag.first || cut.second->Id != drag.second) return;
+		// A linked pair has no other eligible subtitle boundaries inside it.
+		// Continue to respect the user's video and keyframe snap toggles.
+		if (snap_range > 0) {
+			AudioMarkerVector targets;
+			TimeRange range(new_position - snap_range, new_position + snap_range + 1);
+			keyframes_provider.GetSnapMarkers(range, targets);
+			video_position_provider.GetSnapMarkers(range, targets);
+			int best = snap_range + 1;
+			for (auto marker : targets) {
+				int delta = marker->GetPosition() - new_position;
+				if (tabs(delta) < tabs(best)) best = delta;
+			}
+			if (tabs(best) <= snap_range) new_position += best;
+		}
+		int ms = agi::Time(new_position);
+		if (!valid_cut(context, cut, ms)) {
+			hint(context, "切点越过其他对白或超出范围，请给两句各留至少一帧");
+			return;
+		}
+		if (ms == cut.first->End && ms == cut.second->Start) return;
+		cut.first->End = ms;
+		cut.second->Start = ms;
+		auto update = [&](TimeableLine &row) {
+			if (row.GetLine() == cut.first) row.GetRightMarker()->SetPosition(ms);
+			if (row.GetLine() == cut.second) row.GetLeftMarker()->SetPosition(ms);
+		};
+		update(active_line);
+		for (auto &row : inactive_lines) update(row);
+		boost::sort(this->markers, marker_ptr_cmp());
+		commit_connection.Block();
+		drag.amend = context->ass->Commit(wxString::FromUTF8("联动双句切点"), AssFile::COMMIT_DIAG_TIME, drag.amend);
+		commit_connection.Unblock();
+		drag.preview = ms;
+		UpdateSelection();
+		AnnounceMarkerMoved();
+		return;
+	}
+	int before = markers.front()->GetPosition();
 	SetMarkers(markers, new_position, snap_range, clicked_ms != INT_MIN);
+	if (clicked_ms == INT_MIN && before != markers.front()->GetPosition())
+		drag.preview = markers.front()->GetPosition();
+}
+
+void AudioTimingControllerDialogue::FinishDrag() {
+	int preview = drag.preview;
+	drag = {};
+	clicked_ms = INT_MIN;
+	commit_id = -1;
+	if (preview >= 0 && OPT_GET("Studio/Preview After Edit")->GetBool())
+		studio::audio::PlayBoundary(context, preview);
 }
 
 void AudioTimingControllerDialogue::UpdateSelection()
@@ -690,6 +906,7 @@ void AudioTimingControllerDialogue::SetMarkers(std::vector<AudioMarker*> const& 
 	{
 		auto marker = static_cast<DialogueTimingMarker*>(upd_marker);
 		marker->SetPosition(moving_entire_selection ? *marker + shift : ms);
+		if (marker->GetLine() == &active_line) inherited_empty = false;
 		modified_lines.insert(marker->GetLine());
 	}
 
@@ -708,12 +925,17 @@ void AudioTimingControllerDialogue::SetMarkers(std::vector<AudioMarker*> const& 
 
 void AudioTimingControllerDialogue::RegenerateInactiveLines()
 {
+	// A selection or display setting may have changed during mouse capture.
+	// Subsequent drag events must not operate on stale marker addresses.
+	drag = {};
 	using pred = bool(*)(AssDialogue const&);
 	auto predicate = inactive_line_comments->GetBool()
 		? static_cast<pred>([](AssDialogue const&) { return true; })
 		: static_cast<pred>([](AssDialogue const& d) { return !d.Comment; });
 
 	bool was_empty = inactive_lines.empty();
+	if (!modified_lines.empty())
+		for (auto &row : inactive_lines) modified_lines.erase(&row);
 	inactive_lines.clear();
 
 	auto const& sel = context->selectionController->GetSelectedSet();
@@ -777,7 +999,10 @@ void AudioTimingControllerDialogue::AddInactiveLine(Selection const& sel, AssDia
 
 void AudioTimingControllerDialogue::RegenerateSelectedLines()
 {
+	drag = {};
 	bool was_empty = selected_lines.empty();
+	if (!modified_lines.empty())
+		for (auto &row : selected_lines) modified_lines.erase(&row);
 	selected_lines.clear();
 
 	AssDialogue *active = context->selectionController->GetActiveLine();
@@ -856,6 +1081,11 @@ int AudioTimingControllerDialogue::SnapMarkers(int snap_range, std::vector<Audio
 	auto add_inactive = [&](const DialogueTimingMarker *m, bool check)
 	{
 		if (!marker_range.contains(*m)) return;
+		if (style_snap->GetBool()) {
+			auto *row = m->GetLine()->GetLine();
+			auto *current = active_line.GetLine();
+			if (!row || !current || row->Comment || row->Style != current->Style) return;
+		}
 		if (!inactive_markers.empty() && inactive_markers.back() == *m) return;
 		if (check && boost::find(active, m) != end(active)) return;
 		inactive_markers.push_back(*m);
@@ -929,6 +1159,73 @@ int AudioTimingControllerDialogue::SnapMarkers(int snap_range, std::vector<Audio
 }
 
 } // namespace {
+
+namespace studio::audio {
+bool HasPending(AudioTimingController *timing) {
+	auto *dialogue = dynamic_cast<AudioTimingControllerDialogue*>(timing);
+	return dialogue && dialogue->HasPending();
+}
+
+void FinishDrag(AudioTimingController *timing) {
+	if (auto *dialogue = dynamic_cast<AudioTimingControllerDialogue*>(timing))
+		dialogue->FinishDrag();
+}
+
+void PlayBoundary(agi::Context *c, int ms) {
+	auto *provider = c->project->AudioProvider();
+	if (!provider || provider->GetSampleRate() <= 0) return;
+	auto length = provider->GetNumSamples() * 1000 / provider->GetSampleRate();
+	int start = std::max(0, ms - 350);
+	int stop = static_cast<int>(std::min<int64_t>(length, ms + 350));
+	if (stop <= start) {
+		hint(c, "切点超出音频范围");
+		return;
+	}
+	c->videoController->Stop();
+	c->audioController->PlayRange({start, stop});
+}
+
+void NudgeEnd(agi::Context *c, int direction) {
+	auto *timing = c->audioController->GetTimingController();
+	if (timing && !dynamic_cast<AudioTimingControllerDialogue*>(timing)) {
+		hint(c, "请先退出卡拉 OK 模式");
+		return;
+	}
+	if (!can_link(c)) return;
+	auto cut = find_cut(c, false);
+	if (!cut) {
+		hint(c, no_cut);
+		return;
+	}
+	auto const& fps = c->project->Timecodes();
+	if (!fps.IsLoaded()) {
+		hint(c, "逐帧移动需要载入视频或时间码");
+		return;
+	}
+	int frame = fps.FrameAtTime(cut.first->End, agi::vfr::END) + direction;
+	if (frame < 0) {
+		hint(c, "请给前句至少留一帧");
+		return;
+	}
+	// ASS rounds times to centiseconds. Keep exactly this frame as the last
+	// visible frame even when the nominal midpoint rounds outside its interval.
+	int lo = (fps.TimeAtFrame(frame) / 10 + 1) * 10;
+	int hi = fps.TimeAtFrame(frame + 1) / 10 * 10;
+	if (lo > hi) {
+		hint(c, "当前帧无法用 ASS 的时间精度表示");
+		return;
+	}
+	int ms = std::clamp<int>(agi::Time(fps.TimeAtFrame(frame, agi::vfr::END)), lo, hi);
+	if (!valid_cut(c, cut, ms) || fps.FrameAtTime(ms, agi::vfr::END) != frame) {
+		hint(c, "切点越过其他对白或超出范围，请给两句各留至少一帧");
+		return;
+	}
+	cut.first->End = ms;
+	cut.second->Start = ms;
+	c->ass->Commit(wxString::FromUTF8("按帧联动双句切点"), AssFile::COMMIT_DIAG_TIME);
+	if (OPT_GET("Studio/Preview After Edit")->GetBool()) PlayBoundary(c, ms);
+}
+}
 
 std::unique_ptr<AudioTimingController> CreateDialogueTimingController(agi::Context *c)
 {

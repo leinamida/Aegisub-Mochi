@@ -31,9 +31,11 @@
 #include "audio_display.h"
 
 #include "audio_controller.h"
+#include "audio_karaoke.h"
 #include "audio_renderer.h"
 #include "audio_renderer_spectrum.h"
 #include "audio_renderer_waveform.h"
+#include "audio_studio.h"
 #include "audio_timing.h"
 #include "compat.h"
 #include "format.h"
@@ -566,7 +568,9 @@ public:
 		}
 
 		// We lose the marker drag if the button used to initiate it goes up
-		return !event.ButtonUp(button_used);
+		if (!event.ButtonUp(button_used)) return true;
+		studio::audio::FinishDrag(timing_controller);
+		return false;
 	}
 
 	/// Get the position in milliseconds of this group of markers
@@ -949,18 +953,17 @@ void AudioDisplay::PaintLabels(wxDC &dc, TimeRange updtime)
 		int left = RelativeXFromTime(label.range.begin());
 		int width = AbsoluteXFromTime(label.range.length());
 
-		// If it doesn't fit, truncate
-		if (width < extent.GetWidth())
-		{
-			dc.SetClippingRegion(left, audio_top + 4, width, extent.GetHeight());
-			dc.DrawText(label.text, left, audio_top + 4);
-			dc.DestroyClippingRegion();
+		if (width <= 0) continue;
+		int x = left + std::max(0, (width - extent.GetWidth()) / 2);
+		int y = audio_top + 4;
+		wxDCClipper clip(dc, wxRect(left, y, width, extent.GetHeight() + 1));
+		if (!context->karaoke || !context->karaoke->IsEnabled()) {
+			// Preserve legibility against both bright speech and dark silence.
+			dc.SetTextForeground(*wxBLACK);
+			dc.DrawText(label.text, x + 1, y + 1);
+			dc.SetTextForeground(*wxWHITE);
 		}
-		// Otherwise center in the range
-		else
-		{
-			dc.DrawText(label.text, left + (width - extent.GetWidth()) / 2, audio_top + 4);
-		}
+		dc.DrawText(label.text, x, y);
 	}
 }
 
@@ -1280,11 +1283,16 @@ void AudioDisplay::OnAudioOpen(agi::AudioProvider *provider)
 
 void AudioDisplay::OnTimingController()
 {
+	if (audio_marker) {
+		scroll_timer.Stop();
+		SetDraggedObject(nullptr);
+	}
 	AudioTimingController *timing_controller = controller->GetTimingController();
 	if (timing_controller)
 	{
 		timing_controller_connections = agi::signal::make_vector({
 			timing_controller->AddMarkerMovedListener(&AudioDisplay::OnMarkerMoved, this),
+			timing_controller->AddLabelChangedListener(&AudioDisplay::OnMarkerMoved, this),
 			timing_controller->AddUpdatedPrimaryRangeListener(&AudioDisplay::OnSelectionChanged, this),
 			timing_controller->AddUpdatedStyleRangesListener(&AudioDisplay::OnStyleRangesChanged, this),
 		});

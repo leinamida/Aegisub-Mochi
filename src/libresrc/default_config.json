@@ -1,4 +1,10 @@
 {
+	"Studio" : {
+		"Link" : false,
+		"Labels" : true,
+		"Style Snap" : true,
+		"Preview After Edit" : false
+	},
 	"App" : {
 		"Auto" : {
 			"Backup" : true,

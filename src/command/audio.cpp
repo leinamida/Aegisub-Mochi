@@ -36,8 +36,10 @@
 #include "../audio_box.h"
 #include "../audio_controller.h"
 #include "../audio_karaoke.h"
+#include "../audio_studio.h"
 #include "../audio_timing.h"
 #include "../compat.h"
+#include "../frame_main.h"
 #include "../include/aegisub/context.h"
 #include "../libresrc/libresrc.h"
 #include "../options.h"
@@ -453,6 +455,45 @@ static inline void toggle(const char *opt) {
 	OPT_SET(opt)->SetBool(!OPT_GET(opt)->GetBool());
 }
 
+struct StudioAudioToggle final : public Command {
+	const char *id, *opt, *label, *help;
+	StudioAudioToggle(const char *id, const char *opt, const char *label, const char *help)
+	: id(id), opt(opt), label(label), help(help) { }
+	CMD_NAME(id)
+	CMD_TYPE(COMMAND_TOGGLE)
+	wxString StrMenu(const agi::Context *) const override { return wxString::FromUTF8(label); }
+	wxString StrDisplay(const agi::Context *c) const override { return StrMenu(c); }
+	wxString StrHelp() const override { return wxString::FromUTF8(help); }
+	bool IsActive(const agi::Context *) override { return OPT_GET(opt)->GetBool(); }
+	void operator()(agi::Context *) override { toggle(opt); }
+};
+
+enum class CutAction { HearStart, HearEnd, Earlier, Later };
+
+struct StudioAudioCut final : public Command {
+	const char *id, *label, *help;
+	CutAction action;
+	StudioAudioCut(const char *id, const char *label, const char *help, CutAction action)
+	: id(id), label(label), help(help), action(action) { }
+	CMD_NAME(id)
+	wxString StrMenu(const agi::Context *) const override { return wxString::FromUTF8(label); }
+	wxString StrDisplay(const agi::Context *c) const override { return StrMenu(c); }
+	wxString StrHelp() const override { return wxString::FromUTF8(help); }
+	void operator()(agi::Context *c) override {
+		if (action == CutAction::Earlier || action == CutAction::Later) {
+			studio::audio::NudgeEnd(c, action == CutAction::Earlier ? -1 : 1);
+			return;
+		}
+		auto *timing = c->audioController->GetTimingController();
+		if (!timing || !c->project->AudioProvider()) {
+			c->frame->StatusTimeout(wxString::FromUTF8("请先载入音频"), 2200);
+			return;
+		}
+		auto range = timing->GetActiveLineRange();
+		studio::audio::PlayBoundary(c, action == CutAction::HearStart ? range.begin() : range.end());
+	}
+};
+
 struct audio_autoscroll final : public Command {
 	CMD_NAME("audio/opt/autoscroll")
 	CMD_ICON(toggle_audio_autoscroll)
@@ -558,6 +599,22 @@ struct audio_karaoke final : public Command {
 
 namespace cmd {
 	void init_audio() {
+		reg(std::make_unique<StudioAudioToggle>("audio/studio/link", "Studio/Link",
+			"双句联动拖动", "自动提交时，单选并左拖句首或句尾，联动同样式同层、相隔不超过 100 毫秒的相邻对白"));
+		reg(std::make_unique<StudioAudioToggle>("audio/studio/labels", "Studio/Labels",
+			"在音频区显示对白", "在频谱或波形上显示当前样式的行号和正文"));
+		reg(std::make_unique<StudioAudioToggle>("audio/studio/snap", "Studio/Style Snap",
+			"字幕只吸附同样式", "排除其他样式和注释的字幕边界，保留关键帧及视频位置吸附"));
+		reg(std::make_unique<StudioAudioToggle>("audio/studio/preview", "Studio/Preview After Edit",
+			"拖动、微调或挪词后自动试听", "松开拖动或完成联动微调、挪词后，试听交界前后各 350 毫秒"));
+		reg(std::make_unique<StudioAudioCut>("audio/studio/hear/start", "跨句首试听",
+			"连续试听当前句首前后各 350 毫秒", CutAction::HearStart));
+		reg(std::make_unique<StudioAudioCut>("audio/studio/hear/end", "跨句尾试听",
+			"连续试听当前句尾前后各 350 毫秒", CutAction::HearEnd));
+		reg(std::make_unique<StudioAudioCut>("audio/studio/cut/earlier", "双句切点提前一帧",
+			"本句结束提前一帧，下一句同时开始", CutAction::Earlier));
+		reg(std::make_unique<StudioAudioCut>("audio/studio/cut/later", "双句切点推后一帧",
+			"本句结束推后一帧，下一句同时开始", CutAction::Later));
 		reg(std::make_unique<audio_autocommit>());
 		reg(std::make_unique<audio_autonext>());
 		reg(std::make_unique<audio_autoscroll>());
