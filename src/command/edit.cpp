@@ -30,6 +30,7 @@
 // Aegisub Project http://www.aegisub.org/
 
 #include "command.h"
+#include "move_words.h"
 #include "smart_split.h"
 
 #include "../ass_dialogue.h"
@@ -39,6 +40,7 @@
 #include "../async_video_provider.h"
 #include "../audio_controller.h"
 #include "../audio_karaoke.h"
+#include "../audio_studio.h"
 #include "../audio_timing.h"
 #include "../compat.h"
 #include "../dialog_search_replace.h"
@@ -1174,6 +1176,82 @@ void smart_split_line(agi::Context *c, bool at_frame) {
 	                        to_wx(next->Start.GetAssFormatted()), 3000);
 }
 
+struct edit_line_move_words final : public validate_sel_nonempty {
+	bool next;
+	explicit edit_line_move_words(bool forward) : next(forward) {}
+	CMD_NAME(next ? "edit/line/word/next" : "edit/line/word/prev")
+	wxString StrMenu(const agi::Context *) const override {
+		return wxString::FromUTF8(next ? "把选中的句尾挪到下一句" : "把选中的句首挪到上一句");
+	}
+	wxString StrDisplay(const agi::Context *c) const override { return StrMenu(c); }
+	wxString StrHelp() const override {
+		return wxString::FromUTF8("把选中文字挪到相邻的同样式对白，保留两句原有的时间和行首标签");
+	}
+	void operator()(agi::Context *c) override {
+		auto fail = [c](char const *reason) {
+			c->frame->StatusTimeout(wxString::FromUTF8("未挪词 · ") + wxString::FromUTF8(reason), 4000);
+		};
+		auto *src = c->selectionController->GetActiveLine();
+		auto const& sel = c->selectionController->GetSelectedSet();
+		if (!src || sel.size() != 1 || !sel.count(src) || src->Comment)
+			return fail("请单选一条非注释字幕");
+		auto *editor = c->textSelectionController->GetControl();
+		if (!editor || editor->GetReadOnly()) return fail("请先激活字幕编辑框");
+		if (osx::ime::is_preedit(editor)) return fail("请先完成输入法选词");
+		if (c->karaoke && c->karaoke->IsEnabled()) return fail("请先退出卡拉 OK 模式");
+		if (studio::audio::HasPending(c->audioController->GetTimingController()))
+			return fail("请先提交或复原手动打轴修改");
+		auto raw = editor->GetTextRaw();
+		if (!raw.data() || std::string_view(raw.data(), raw.length()) != src->Text.get())
+			return fail("请等待编辑框与字幕内容同步");
+		auto it = c->ass->iterator_to(*src);
+		auto& events = c->ass->Events;
+		do {
+			if (next) {
+				if (++it == events.end()) return fail("后面没有同样式字幕了");
+			}
+			else {
+				if (it == events.begin()) return fail("前面没有同样式字幕了");
+				--it;
+			}
+		} while (it->Comment || it->Style != src->Style);
+		auto *dst = &*it;
+		auto *left = next ? src : dst;
+		auto *right = next ? dst : src;
+		if (left->Actor != right->Actor || left->Layer != right->Layer ||
+		    !left->Effect.get().empty() || !right->Effect.get().empty())
+			return fail("请检查两句的说话人、图层和效果");
+		if (left->Start >= left->End || right->Start >= right->End ||
+		    left->End > right->Start || right->Start - left->End > 2000)
+			return fail("请检查时间顺序、重叠和间隔（最长 2 秒）");
+		for (auto& line : events) {
+			if (&line != src && &line != dst && !line.Comment && line.Style == src->Style &&
+			    line.Layer == src->Layer && line.Start < right->End && line.End > left->Start)
+				return fail("此处另有同样式对白，请手动确认");
+		}
+
+		studio::words::Plan plan;
+		int first = editor->GetSelectionStart(), last = editor->GetSelectionEnd();
+		if (auto error = studio::words::prepare(src->Text.get(), dst->Text.get(), first, last, next, plan))
+			return fail(error);
+
+		// Snapshot both flyweights and the source selection before the single undo point.
+		decltype(AssDialogueBase::Text) source_text(plan.source), target_text(plan.target);
+		c->textSelectionController->SetSelection(first, last);
+		src->Text = source_text;
+		dst->Text = target_text;
+		c->ass->Commit(wxString::FromUTF8("跨行挪词"), AssFile::COMMIT_DIAG_TEXT);
+		c->selectionController->SetSelectionAndActive({dst}, dst);
+		c->textSelectionController->SetInsertionPoint(plan.last);
+		c->textSelectionController->SetSelection(plan.first, plan.last);
+		editor->SetSelection(plan.first, plan.last);
+		editor->SetFocus();
+		c->frame->StatusTimeout(wxString::FromUTF8(next ? "已挪到下一句 · 时间不变" : "已挪到上一句 · 时间不变"), 2400);
+		if (OPT_GET("Studio/Preview After Edit")->GetBool() && c->project->AudioProvider())
+			studio::audio::PlayBoundary(c, next ? right->Start : left->End);
+	}
+};
+
 struct edit_line_split_smart final : public validate_sel_nonempty {
 	CMD_NAME("edit/line/split/smart")
 	wxString StrMenu(const agi::Context *) const override { return wxString::FromUTF8("智能拆句（按可见字数）"); }
@@ -1369,6 +1447,8 @@ namespace cmd {
 		reg(std::make_unique<edit_line_paste>());
 		reg(std::make_unique<edit_line_paste_over>());
 		reg(std::make_unique<edit_line_recombine>());
+		reg(std::make_unique<edit_line_move_words>(false));
+		reg(std::make_unique<edit_line_move_words>(true));
 		reg(std::make_unique<edit_line_split_by_karaoke>());
 		reg(std::make_unique<edit_line_split_smart>());
 		reg(std::make_unique<edit_line_split_smart_video>());
