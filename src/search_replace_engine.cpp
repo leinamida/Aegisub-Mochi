@@ -23,10 +23,17 @@
 #include "selection_controller.h"
 #include "text_selection_controller.h"
 
+#include <libaegisub/ass/dialogue_parser.h>
 #include <libaegisub/exception.h>
 #include <libaegisub/util.h>
 
 #include <boost/locale/conversion.hpp>
+#include <unicode/bytestream.h>
+#include <unicode/edits.h>
+#include <unicode/normalizer2.h>
+
+#include <optional>
+#include <stdexcept>
 
 #include <wx/msgdlg.h>
 
@@ -53,6 +60,124 @@ std::string const& get_normalized(const AssDialogue *diag, decltype(&AssDialogue
 }
 
 typedef std::function<MatchState (const AssDialogue*, size_t)> matcher;
+
+// Match the visible string as a whole so anchors and lookarounds still refer
+// to a line, not every style run. Write only ranges mapping to one contiguous
+// piece of the original. Captures must be expanded on the original match.
+struct TextEdit {
+	size_t start, end;
+	std::string text;
+};
+
+class ProtectedSearch {
+	SearchReplaceSettings settings;
+	std::optional<boost::u32regex> pattern;
+public:
+	explicit ProtectedSearch(SearchReplaceSettings const& s) : settings(s) {
+		if (s.use_regex)
+			pattern = boost::make_u32regex(s.find, boost::u32regex::perl |
+				(s.match_case ? 0 : boost::u32regex::icase));
+		else
+			settings.find = boost::locale::normalize(s.find);
+	}
+
+	std::vector<TextEdit> edits(std::string const& raw, size_t from, size_t& skipped,
+	                            bool first_only = false, bool find_only = false) const {
+		namespace dt = agi::ass::DialogueTokenType;
+		std::vector<TextEdit> out;
+		if (settings.find.empty() || from > raw.size()) return out;
+		std::string visible;
+		std::vector<size_t> offsets;
+		auto tokens = agi::ass::TokenizeDialogueBody(raw);
+		agi::ass::MarkDrawings(raw, tokens);
+		size_t p = 0;
+		for (auto tok : tokens) {
+			if (tok.type == dt::TEXT || tok.type == dt::LINE_BREAK) {
+				visible.append(raw, p, tok.length);
+				for (size_t n = 0; n < tok.length; ++n) offsets.push_back(p + n);
+			}
+			p += tok.length;
+		}
+		if (p != raw.size() || (visible.empty() && !raw.empty())) return out;
+		// Do not normalize the complete ASS field: even an unmatched line's
+		// font name or comment may contain decomposed characters.
+		icu::Edits changes;
+		std::string plain;
+		icu::StringByteSink sink(&plain);
+		UErrorCode err = U_ZERO_ERROR;
+		auto nfc = icu::Normalizer2::getNFCInstance(err);
+		if (U_FAILURE(err)) throw std::runtime_error(u_errorName(err));
+		nfc->normalizeUTF8(0, visible, sink, &changes, err);
+		if (U_FAILURE(err)) throw std::runtime_error(u_errorName(err));
+		auto map = changes.getFineIterator();
+		auto add = [&](size_t a, size_t b, std::string replacement) {
+			size_t left = map.sourceIndexFromDestinationIndex(a, err);
+			size_t right = map.sourceIndexFromDestinationIndex(b, err);
+			if (U_FAILURE(err)) throw std::runtime_error(u_errorName(err));
+			if (left > right || right > offsets.size()) return;
+			// At a zero-width boundary insert just before the next text byte,
+			// or after the last one when matching $ before trailing overrides.
+			size_t start = left < offsets.size() ? offsets[left] : offsets.empty() ? 0 : offsets.back() + 1;
+			if (start < from) return;
+			size_t end = right == left ? start : offsets[right - 1] + 1;
+			// Find-only may highlight a word spanning an override, but never
+			// turn the highlighted range into a destructive replacement.
+			if ((!find_only && end - start != right - left) || (a != b && left == right) ||
+			    map.destinationIndexFromSourceIndex(left, err) != int64_t(a) ||
+			    map.destinationIndexFromSourceIndex(right, err) != int64_t(b)) {
+				++skipped;
+				return;
+			}
+			out.push_back({start, end, std::move(replacement)});
+		};
+		if (pattern) {
+			auto it = boost::make_u32regex_iterator(plain, *pattern);
+			for (; it != decltype(it)(); ++it) {
+				auto const& m = (*it)[0];
+				add(m.first - plain.cbegin(), m.second - plain.cbegin(),
+				    find_only ? std::string{} : it->format(settings.replace_with));
+				if (first_only && !out.empty()) break;
+			}
+		}
+		else {
+			for (size_t pos = 0; pos < plain.size();) {
+				size_t a, b;
+				if (settings.match_case) {
+					a = plain.find(settings.find, pos);
+					if (a == bad_pos) break;
+					b = a + settings.find.size();
+				}
+				else {
+					auto found = agi::util::ifind(plain.substr(pos), settings.find);
+					if (found.first == bad_pos) break;
+					a = pos + found.first;
+					b = pos + found.second;
+				}
+				if (b <= pos || (settings.exact_match && (a || b != plain.size()))) break;
+				add(a, b, settings.replace_with);
+				if (first_only && !out.empty()) break;
+				pos = b;
+			}
+		}
+		return out;
+	}
+};
+
+bool protect_text(SearchReplaceSettings const& settings) {
+	return settings.skip_tags && settings.field == SearchReplaceSettings::Field::TEXT;
+}
+
+std::string apply_edits(std::string const& raw, std::vector<TextEdit> const& edits) {
+	std::string result;
+	size_t pos = 0;
+	for (auto const& edit : edits) {
+		result.append(raw, pos, edit.start - pos);
+		result += edit.text;
+		pos = edit.end;
+	}
+	result.append(raw, pos);
+	return result;
+}
 
 class noop_accessor {
 	boost::flyweight<std::string> AssDialogueBase::*field;
@@ -167,14 +292,26 @@ bool SearchReplaceEngine::FindReplace(bool replace) {
 	if (!initialized)
 		return false;
 
-	auto matches = GetMatcher(settings);
+	matcher matches;
+	std::optional<ProtectedSearch> guarded;
+	std::vector<TextEdit> pending;
+	if (protect_text(settings)) {
+		guarded.emplace(settings);
+		matches = [&](AssDialogue const *d, size_t from) -> MatchState {
+			size_t skipped = 0;
+			pending = guarded->edits(d->Text.get(), from, skipped, true, !replace);
+			if (pending.empty()) return bad_match;
+			return {nullptr, pending.front().start, pending.front().end};
+		};
+	}
+	else matches = GetMatcher(settings);
 
 	AssDialogue *line = context->selectionController->GetActiveLine();
 	auto it = context->ass->iterator_to(*line);
 	size_t pos = 0;
 
 	auto replace_ms = bad_match;
-	if (replace) {
+	if (replace && !(settings.ignore_comments && line->Comment)) {
 		if (settings.field == SearchReplaceSettings::Field::TEXT)
 			pos = context->textSelectionController->GetSelectionStart();
 
@@ -184,8 +321,14 @@ bool SearchReplaceEngine::FindReplace(bool replace) {
 				end = context->textSelectionController->GetSelectionEnd();
 
 			if (end == bad_pos || (pos == replace_ms.start && end == replace_ms.end)) {
-				Replace(line, replace_ms);
+				bool zero_width = replace_ms.start == replace_ms.end;
+				if (guarded) {
+					line->Text = apply_edits(line->Text.get(), pending);
+					replace_ms.end = replace_ms.start + pending.front().text.size();
+				}
+				else Replace(line, replace_ms);
 				pos = replace_ms.end;
+				if (guarded && zero_width) ++pos;
 				context->ass->Commit(_("replace"), AssFile::COMMIT_DIAG_TEXT);
 			}
 			else {
@@ -240,11 +383,33 @@ bool SearchReplaceEngine::ReplaceAll() {
 
 	size_t count = 0;
 
-	auto matches = GetMatcher(settings);
-
 	auto const& sel = context->selectionController->GetSelectedSet();
 	bool selection_only = settings.limit_to == SearchReplaceSettings::Limit::SELECTED;
+	if (protect_text(settings)) {
+		ProtectedSearch search(settings);
+		size_t skipped = 0;
+		std::vector<std::pair<AssDialogue *, decltype(AssDialogueBase::Text)>> plan;
+		for (auto& diag : context->ass->Events) {
+			if (selection_only && !sel.count(&diag)) continue;
+			if (settings.ignore_comments && diag.Comment) continue;
+			auto edits = search.edits(diag.Text.get(), 0, skipped);
+			if (edits.empty()) continue;
+			count += edits.size();
+			auto text = apply_edits(diag.Text.get(), edits);
+			if (text != diag.Text.get()) plan.emplace_back(&diag, std::move(text));
+		}
+		// Do not publish partial edits if a later regular expression fails.
+		for (auto const& [line, text] : plan) line->Text = text;
+		if (!plan.empty()) context->ass->Commit(_("replace"), AssFile::COMMIT_DIAG_TEXT);
+		if (skipped)
+			wxMessageBox(wxString::Format(wxString::FromUTF8("已替换 %d 处，跳过 %d 处跨标签或不完整字符的匹配。"), int(count), int(skipped)));
+		else if (count)
+			wxMessageBox(fmt_plural(count, "One match was replaced.", "%d matches were replaced.", (int)count));
+		else wxMessageBox(_("No matches found."));
+		return true;
+	}
 
+	auto matches = GetMatcher(settings);
 	for (auto& diag : context->ass->Events) {
 		if (selection_only && !sel.count(&diag)) continue;
 		if (settings.ignore_comments && diag.Comment) continue;
