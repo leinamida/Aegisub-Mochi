@@ -34,6 +34,8 @@
 #include <libaegisub/ycbcr.h>
 
 #include <chrono>
+#include <deque>
+#include <utility>
 #include <optional>
 
 #include <wx/timer.h>
@@ -85,6 +87,8 @@ class VideoController final : public wxEvtHandler {
 
 	/// The last frame to play if video is currently playing
 	int end_frame = 0;
+	std::deque<std::pair<int, int>> review_ranges;
+	void NextReviewRange();
 
 	/// The frame number which was last requested from the video provider,
 	/// which may not be the same thing as the currently displayed frame
@@ -156,6 +160,7 @@ public:
 	void PrevFrame();
 	/// Seek to the beginning of the current line, then play to the end of it
 	void PlayLine();
+	void PlayReview(std::deque<std::pair<int, int>> ranges);
 	/// Stop playing
 	void Stop();
 

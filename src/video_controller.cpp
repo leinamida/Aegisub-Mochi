@@ -168,7 +168,39 @@ void VideoController::PlayLine() {
 	playback.Start(10);
 }
 
+void VideoController::PlayReview(std::deque<std::pair<int,int>> ranges) {
+	Stop();
+	if (!provider) {
+		context->audioController->PlayReview(std::move(ranges));
+		return;
+	}
+	review_ranges = std::move(ranges);
+	NextReviewRange();
+}
+
+void VideoController::NextReviewRange() {
+	// Advance only at the natural end of a clip. Seeking, stopping or replacing
+	// the provider cancels the rest of the queue via Stop().
+	playback.Stop();
+	context->audioController->Stop();
+	while (provider && !review_ranges.empty()) {
+		auto [a, b] = review_ranges.front();
+		review_ranges.pop_front();
+		int first = std::max(0, FrameAtTime(a, agi::vfr::START));
+		end_frame = std::min(provider->GetFrameCount(), FrameAtTime(b, agi::vfr::END) + 1);
+		if (first >= end_frame) continue;
+		start_ms = std::max(0, TimeAtFrame(first));
+		JumpToFrame(first);
+		int last = std::min(context->audioController->GetDuration(), b);
+		if (last > start_ms) context->audioController->PlayRange(TimeRange(start_ms, last));
+		playback_start_time = std::chrono::steady_clock::now();
+		playback.Start(10);
+		return;
+	}
+}
+
 void VideoController::Stop() {
+	review_ranges.clear();
 	if (IsPlaying()) {
 		playback.Stop();
 		context->audioController->Stop();
@@ -180,8 +212,10 @@ void VideoController::OnPlayTimer(wxTimerEvent &) {
 	int next_frame = FrameAtTime(start_ms + duration_cast<milliseconds>(steady_clock::now() - playback_start_time).count());
 	if (next_frame == frame_n) return;
 
-	if (next_frame >= end_frame)
-		Stop();
+	if (next_frame >= end_frame) {
+		if (review_ranges.empty()) Stop();
+		else NextReviewRange();
+	}
 	else {
 		frame_n = next_frame;
 		RequestFrame();

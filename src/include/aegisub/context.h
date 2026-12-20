@@ -29,6 +29,7 @@ class Project;
 class SearchReplaceEngine;
 class InitialLineState;
 class SelectionController;
+class StudioReview;
 class SubsController;
 class BaseGrid;
 class TextSelectionController;
@@ -67,6 +68,7 @@ struct Context {
 	std::unique_ptr<DialogManager> dialog;
 	FrameMain *frame = nullptr;
 	VideoDisplay *videoDisplay = nullptr;
+	std::shared_ptr<StudioReview> studioReview;
 
 	Context();
 	~Context();

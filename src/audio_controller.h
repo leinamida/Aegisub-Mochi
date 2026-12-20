@@ -33,6 +33,8 @@
 #include <libaegisub/signal.h>
 
 #include <cstdint>
+#include <deque>
+#include <utility>
 #include <wx/event.h>
 #include <wx/power.h>
 #include <wx/timer.h>
@@ -83,6 +85,7 @@ class AudioController final : public wxEvtHandler, private agi::signal::Connecti
 	};
 	/// The current playback mode
 	PlaybackMode playback_mode = PM_NotPlaying;
+	std::deque<std::pair<int, int>> review_ranges;
 
 	/// Timer used for playback position updates
 	wxTimer playback_timer;
@@ -122,11 +125,11 @@ class AudioController final : public wxEvtHandler, private agi::signal::Connecti
 	/// @return The index of the first sample that is wholly inside the millisecond
 	int64_t SamplesFromMilliseconds(int64_t ms) const;
 
+public:
 	/// Get the duration of the currently open audio in milliseconds, or 0 if none
 	/// @return Duration in milliseconds
 	int GetDuration() const;
 
-public:
 	AudioController(agi::Context *context);
 	~AudioController();
 
@@ -136,6 +139,7 @@ public:
 	/// The end of the played back range may be requested changed, but is not
 	/// changed automatically from any other operations.
 	void PlayRange(const TimeRange &range);
+	void PlayReview(std::deque<std::pair<int, int>> ranges);
 
 	/// @brief Start or restart audio playback, playing the primary playback range
 	///

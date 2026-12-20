@@ -69,6 +69,10 @@ void AudioController::OnPlaybackTimer(wxTimerEvent &)
 	{
 		// The +200 is to allow the player to end the sound output cleanly,
 		// otherwise a popping artifact can sometimes be heard.
+		if (!review_ranges.empty()) {
+			PlayReview(std::move(review_ranges));
+			return;
+		}
 		Stop();
 	}
 	else
@@ -136,6 +140,7 @@ void AudioController::OnTimingControllerUpdatedPrimaryRange()
 
 void AudioController::PlayRange(const TimeRange &range)
 {
+	review_ranges.clear();
 	if (!player) return;
 
 	player->Play(SamplesFromMilliseconds(range.begin()), SamplesFromMilliseconds(range.length()));
@@ -143,6 +148,23 @@ void AudioController::PlayRange(const TimeRange &range)
 	playback_timer.Start(20);
 
 	AnnouncePlaybackPosition(range.begin());
+}
+
+void AudioController::PlayReview(std::deque<std::pair<int,int>> ranges)
+{
+	if (!player) return;
+	const int duration = GetDuration();
+	while (!ranges.empty()) {
+		auto [first, last] = ranges.front();
+		ranges.pop_front();
+		first = std::max(0, first);
+		last = std::min(last, duration);
+		if (last <= first) continue;
+		PlayRange(TimeRange(first, last));
+		review_ranges = std::move(ranges);
+		return;
+	}
+	Stop();
 }
 
 void AudioController::PlayPrimaryRange()
@@ -161,6 +183,7 @@ void AudioController::PlayToEndOfPrimary(int start_ms)
 
 void AudioController::PlayToEnd(int start_ms)
 {
+	review_ranges.clear();
 	if (!player) return;
 
 	int64_t start_sample = SamplesFromMilliseconds(start_ms);
@@ -173,6 +196,7 @@ void AudioController::PlayToEnd(int start_ms)
 
 void AudioController::Stop()
 {
+	review_ranges.clear();
 	if (!player) return;
 
 	player->Stop();

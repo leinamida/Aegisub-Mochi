@@ -31,6 +31,8 @@
 
 #include <libaegisub/path.h>
 
+void AttachStudioReview(agi::Context *);
+
 namespace agi {
 Context::Context()
 : ass(std::make_unique<AssFile>())
@@ -47,6 +49,7 @@ Context::Context()
 , dialog(std::make_unique<DialogManager>())
 {
 	subsController->SetSelectionController(selectionController.get());
+	AttachStudioReview(this);
 }
 
 Context::~Context() = default;

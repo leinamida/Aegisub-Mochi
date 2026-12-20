@@ -30,6 +30,7 @@
 // Aegisub Project http://www.aegisub.org/
 
 #include "command.h"
+#include "studio_review.h"
 
 #include "../ass_dialogue.h"
 #include "../ass_file.h"
@@ -507,6 +508,7 @@ struct grid_swap final : public Command {
 
 namespace cmd {
 	void init_grid() {
+		RegisterStudioReview();
 		reg(std::make_unique<grid_line_next>());
 		reg(std::make_unique<grid_line_next_create>());
 		reg(std::make_unique<grid_line_prev>());
