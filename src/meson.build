@@ -44,6 +44,7 @@ aegisub_src = files(
     'command/edit.cpp',
     'command/grid.cpp',
     'command/studio_review.cpp',
+    'command/studio_shortcuts.cpp',
     'command/help.cpp',
     'command/keyframe.cpp',
     'command/recent.cpp',

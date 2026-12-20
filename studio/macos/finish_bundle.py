@@ -23,16 +23,16 @@ def finish(build, notices=None):
         contents = temp / "Contents"
         exe = contents / "MacOS/aegisub"
         data = exe.read_bytes()
-        for key in (b"studio/review/list", b"Aegisub Mochi", b"audio/studio/link", b"time/qc/list"):
+        for key in (b"studio/shortcuts", b"studio/review/list", b"Aegisub Mochi", b"audio/studio/link", b"time/qc/list"):
             if key not in data:
                 raise RuntimeError(f"Missing Mochi feature: {key!r}")
         exe.rename(exe.with_name("Aegisub-Mochi"))
         info.update(CFBundleName=name, CFBundleDisplayName=name,
                     CFBundleIdentifier="io.github.leinamida.AegisubMochi",
-                    CFBundleExecutable="Aegisub-Mochi", CFBundleVersion="1",
+                    CFBundleExecutable="Aegisub-Mochi", CFBundleVersion="2",
                     CFBundleShortVersionString="1.0.0",
-                    CFBundleLongVersionString="Aegisub Mochi 1.0.0 Beta 1",
-                    CFBundleGetInfoString="Aegisub Mochi · 麻薯字幕 1.0 Beta 1 · based on Aegisub 3.5.1")
+                    CFBundleLongVersionString="Aegisub Mochi 1.0.0 Beta 2",
+                    CFBundleGetInfoString="Aegisub Mochi · 麻薯字幕 1.0 Beta 2 · based on Aegisub 3.5.1")
         info.pop("CFBundleSignature", None)
         for doc in info.get("CFBundleDocumentTypes", []):
             doc["LSHandlerRank"] = "None"

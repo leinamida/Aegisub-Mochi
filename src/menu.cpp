@@ -23,6 +23,7 @@
 
 #include "auto4_base.h"
 #include "command/command.h"
+#include "command/studio_shortcuts.h"
 #include "compat.h"
 #include "format.h"
 #include "libresrc/libresrc.h"
@@ -246,8 +247,10 @@ public:
 		// This also gets clicks on unrelated things such as the toolbar, so
 		// the window ID ranges really need to be unique
 		size_t id = static_cast<size_t>(evt.GetId() - id_base);
-		if (id < items.size() && context)
-			cmd::call(items[id], context);
+		if (id < items.size() && context) {
+			if (!HandleShortcutGuideMenu(items[id]))
+				cmd::call(items[id], context);
+		}
 
 #ifdef __WXMAC__
 		else {

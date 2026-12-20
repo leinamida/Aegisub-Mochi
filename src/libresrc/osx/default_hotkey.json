@@ -4,6 +4,7 @@
         "audio/play/line" : ["Tab"]
     },
     "Default" : {
+        "studio/shortcuts" : ["Ctrl-Alt-/"],
         "edit/line/word/prev" : ["Ctrl-Alt-U"],
         "edit/line/word/next" : ["Ctrl-Alt-J"],
         "audio/studio/link" : ["Ctrl-Alt-L"],

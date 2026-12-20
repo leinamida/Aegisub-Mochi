@@ -2,6 +2,10 @@
 
 The preview was developed on an Intel Mac with an x86_64 deployment target of macOS 13. The Mochi changes are based on the Aegisub v3.5.1 commit `088ca6caa878209e279871f8897273f49342372b`. The original local app was built with Apple Clang 17, Python 3.9, Meson 1.9.2, CMake 3.31.10, Ninja 1.13 and NASM 2.16.03. Other platforms have not been validated for Mochi.
 
+## Branch note
+
+The native shortcut guide is in the local Beta 2 source. To build this working tree, skip the clone and cd lines below and run the remaining commands from its root. The Beta 1 tag and download refer to the earlier published build. Both builds use the same dependencies.
+
 ## Prepare
 
 Use a Git clone so that upstream's version script can generate both `git_version.h` and the bundle substitution file. Install Xcode or its command line tools with an SDK, Python 3, Meson, CMake, Ninja, NASM and pkg-config. For translated interface resources also put GNU gettext's `msgfmt` on PATH before configuration.
@@ -60,3 +64,7 @@ This recipe builds resources from the checkout. The 1.0 Beta 1 DMG reuses prebui
 ## Manual smoke test
 
 At 25 fps, use three lines of the same style at 0–1.00 s, 1.04–2.04 s and 2.00–3.00 s. Check for one blank frame followed by a one-frame overlap. On the first row, press Command–Option–2. The first boundary should become shared. The other overlap should remain. Open the review list to check both changed rows, then undo once. During playback, add a mark and check that the current selection stays unchanged.
+
+## Shortcut guide checks
+
+In a separate test profile, select a few characters in a subtitle, open the guide with Command–Option–/, search for 挪词, press Down and toggle it closed. Check that the text selection, timing and edit history are unchanged. Repeat with focus in the audio panel and with the menu entry. Check Escape, the close button and the five-question review. Reassign a key and check the displayed binding. With an old profile, check that the migration preserves an existing binding for the same key in any context. Verify that a deliberate unbinding survives a restart.

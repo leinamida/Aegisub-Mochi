@@ -68,6 +68,8 @@
         { "command" : "tool/line/select" }
     ],
     "main/proofread" : [
+        { "command" : "studio/shortcuts" },
+        {},
         { "submenu" : "main/proofread/audio", "text" : "双句打轴与试听" },
         { "command" : "time/qc/next" },
         { "command" : "time/qc/list" },

@@ -23,6 +23,7 @@
 
 #include <libaegisub/path.h>
 
+#include <algorithm>
 #include <boost/range/algorithm/find.hpp>
 #include <boost/range/iterator_range.hpp>
 #include <wx/intl.h>
@@ -99,12 +100,15 @@ void init() {
 	}
 
 	if (boost::find(migrations, "duplicate -> split") == end(migrations)) {
-		auto hk_map = hotkey::inst->GetHotkeyMap();
-		for (auto const& hotkey : boost::make_iterator_range(hk_map.equal_range("edit/line/duplicate/shift"))) {
+		// In a sparse profile the replacement can sort before the end
+		// iterator. Read the old map and insert into a separate copy.
+		auto const& original = inst->GetHotkeyMap();
+		auto hk_map = original;
+		for (auto const& hotkey : boost::make_iterator_range(original.equal_range("edit/line/duplicate/shift"))) {
 			auto combo = agi::hotkey::Combo(hotkey.second.Context(), "edit/line/split/before", hotkey.second.Str());
 			hk_map.emplace(combo.CmdName(), combo);
 		}
-		for (auto const& hotkey : boost::make_iterator_range(hk_map.equal_range("edit/line/duplicate/shift_back"))) {
+		for (auto const& hotkey : boost::make_iterator_range(original.equal_range("edit/line/duplicate/shift_back"))) {
 			auto combo = agi::hotkey::Combo(hotkey.second.Context(), "edit/line/split/after", hotkey.second.Str());
 			hk_map.emplace(combo.CmdName(), combo);
 		}
@@ -117,6 +121,21 @@ void init() {
 	}
 
 #ifdef __WXMAC__
+	// Also upgrade a pre-Mochi hotkey.json. A local shortcut must never
+	// shadow a user's binding, including one in a more specific context.
+	if (boost::find(migrations, "studio/shortcuts") == end(migrations)) {
+		constexpr auto command = "studio/shortcuts";
+		constexpr auto key = "Ctrl-Alt-/";
+		auto const& current = inst->GetHotkeyMap();
+		if (!current.count(command) && std::none_of(current.begin(), current.end(),
+			[&](auto const& item) { return item.second.Str() == key; })) {
+			auto updated = current;
+			updated.emplace(command, agi::hotkey::Combo("Default", command, key));
+			inst->SetHotkeyMap(std::move(updated));
+		}
+		migrations.emplace_back(command);
+	}
+
 	if (boost::find(migrations, "app/minimize") == end(migrations)) {
 		migrate_hotkeys(added_hotkeys_minimize);
 		migrations.emplace_back("app/minimize");
@@ -237,12 +256,13 @@ std::string keypress_to_str(int key_code, int modifier) {
 	return combo;
 }
 
-static bool check(std::string_view context, agi::Context *c, int key_code, int modifier) {
+static bool check(std::string_view context, agi::Context *c, int key_code, int modifier, bool repeat) {
 	std::string combo = keypress_to_str(key_code, modifier);
 	if (combo.empty()) return false;
 
 	auto command = inst->Scan(context, combo, OPT_GET("Audio/Medusa Timing Hotkeys")->GetBool());
 	if (!command.empty()) {
+		if (repeat && command == "studio/shortcuts") return true;
 		cmd::call(command, c);
 		return true;
 	}
@@ -251,7 +271,7 @@ static bool check(std::string_view context, agi::Context *c, int key_code, int m
 
 bool check(std::string_view context, agi::Context *c, wxKeyEvent &evt) {
 	try {
-		if (!check(context, c, evt.GetKeyCode(), evt.GetModifiers())) {
+		if (!check(context, c, evt.GetKeyCode(), evt.GetModifiers(), evt.IsAutoRepeat())) {
 			evt.Skip();
 			return false;
 		}
