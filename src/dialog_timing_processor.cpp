@@ -30,14 +30,20 @@
 #include "ass_dialogue.h"
 #include "ass_file.h"
 #include "async_video_provider.h"
+#include "audio_controller.h"
+#include "audio_karaoke.h"
+#include "audio_studio.h"
 #include "compat.h"
 #include "format.h"
+#include "frame_main.h"
 #include "help_button.h"
 #include "include/aegisub/context.h"
 #include "libresrc/libresrc.h"
 #include "options.h"
 #include "project.h"
 #include "selection_controller.h"
+#include "text_selection_controller.h"
+#include "timing_qc.h"
 #include "utils.h"
 
 #include <libaegisub/address_of_adaptor.h>
@@ -58,6 +64,7 @@
 #include <wx/slider.h>
 #include <wx/statbox.h>
 #include <wx/stattext.h>
+#include <wx/stc/stc.h>
 #include <wx/textctrl.h>
 #include <wx/valnum.h>
 
@@ -97,7 +104,7 @@ struct DialogTimingProcessor {
 	void UpdateControls();
 
 	/// Process the file
-	void Process();
+	bool Process();
 
 	/// Get a list of dialogue lines in the file sorted by start time
 	std::vector<AssDialogue*> SortDialogues();
@@ -306,7 +313,7 @@ void DialogTimingProcessor::UpdateControls() {
 }
 
 void DialogTimingProcessor::OnApply(wxCommandEvent &) {
-	d.TransferDataFromWindow();
+	if (!d.Validate() || !d.TransferDataFromWindow() || !Process()) return;
 	// Save settings
 	OPT_SET("Tool/Timing Post Processor/Lead/IN")->SetInt(leadIn);
 	OPT_SET("Tool/Timing Post Processor/Lead/OUT")->SetInt(leadOut);
@@ -323,7 +330,6 @@ void DialogTimingProcessor::OnApply(wxCommandEvent &) {
 	OPT_SET("Tool/Timing Post Processor/Enable/Adjacent")->SetBool(adjsEnable->IsChecked());
 	OPT_SET("Tool/Timing Post Processor/Only Selection")->SetBool(onlySelection->IsChecked());
 
-	Process();
 	d.EndModal(0);
 }
 
@@ -336,7 +342,11 @@ std::vector<AssDialogue*> DialogTimingProcessor::SortDialogues() {
 
 	std::vector<AssDialogue*> sorted;
 
-	auto valid_line = [&](const AssDialogue *d) { return !d->Comment && styles.count(d->Style); };
+	// Do not turn untimed placeholders into timed lines by adding lead-out
+	// or bringing the adjacent caption forward.
+	auto valid_line = [&](const AssDialogue *d) {
+		return !d->Comment && d->Start != d->End && styles.count(d->Style);
+	};
 	if (onlySelection->IsChecked())
 		boost::copy(c->selectionController->GetSelectedSet() | filtered(valid_line),
 		    back_inserter(sorted));
@@ -345,11 +355,17 @@ std::vector<AssDialogue*> DialogTimingProcessor::SortDialogues() {
 		boost::push_back(sorted, c->ass->Events | agi::address_of | filtered(valid_line));
 	}
 
+	if (sorted.empty()) {
+		wxMessageBox(to_wx("所选范围没有已打轴的对白，注释和零时长待打行已跳过。"),
+		              to_wx("时间后处理"), wxOK | wxICON_INFORMATION, &d);
+		return sorted;
+	}
+
 	// Check if rows are valid
 	for (auto diag : sorted) {
 		if (diag->Start > diag->End) {
 			wxMessageBox(
-				fmt_tl("One of the lines in the file (%i) has negative duration. Aborting.", diag->Row),
+				fmt_tl("One of the lines in the file (%i) has negative duration. Aborting.", diag->Row + 1),
 				_("Invalid script"),
 				wxOK | wxICON_ERROR | wxCENTER);
 			sorted.clear();
@@ -358,7 +374,7 @@ std::vector<AssDialogue*> DialogTimingProcessor::SortDialogues() {
 	}
 
 	boost::sort(sorted, [](const AssDialogue *a, const AssDialogue *b) {
-		return a->Start < b->Start;
+		return a->Start != b->Start ? a->Start < b->Start : a->Row < b->Row;
 	});
 	return sorted;
 }
@@ -383,9 +399,22 @@ static int safe_time(Iter begin, Iter end, AssDialogue *comp, int initial, Field
 	return initial;
 }
 
-void DialogTimingProcessor::Process() {
-	std::vector<AssDialogue*> sorted = SortDialogues();
-	if (sorted.empty()) return;
+bool DialogTimingProcessor::Process() {
+	auto originals = SortDialogues();
+	if (originals.empty()) return false;
+
+	// Run the complete chain on detached rows. A failed snap can affect the
+	// two adjoining cuts as well, so never apply only half of a failed batch.
+	std::vector<AssDialogue> plan;
+	std::vector<AssDialogue*> sorted;
+	plan.reserve(originals.size());
+	sorted.reserve(originals.size());
+	for (auto *line : originals) {
+		plan.emplace_back(static_cast<AssDialogueBase const&>(*line));
+		sorted.push_back(&plan.back());
+	}
+	auto const& fps = c->project->Timecodes();
+	int frame_count = c->project->VideoProvider() ? c->project->VideoProvider()->GetFrameCount() : 0;
 
 	// Add lead-in/out
 	if (hasLeadIn->IsChecked() && leadIn) {
@@ -420,11 +449,10 @@ void DialogTimingProcessor::Process() {
 	}
 
 	// Keyframe snapping
-	if (keysEnable->IsChecked()) {
+	if (keysEnable->IsChecked() && fps.IsLoaded() && !c->project->Keyframes().empty()) {
 		std::vector<int> kf = c->project->Keyframes();
-		auto fps = c->project->Timecodes();
-		if (auto provider = c->project->VideoProvider())
-			kf.push_back(provider->GetFrameCount() - 1);
+		if (frame_count > 0 && frame_count - 1 > kf.back())
+			kf.push_back(frame_count - 1);
 
 		for (AssDialogue *cur : sorted) {
 			// Get start/end frames
@@ -445,10 +473,50 @@ void DialogTimingProcessor::Process() {
 		}
 	}
 
-	c->ass->Commit(_("timing processor"), AssFile::COMMIT_DIAG_TIME);
+	int rejected = 0;
+	wxString detail;
+	std::vector<size_t> edits;
+	for (size_t i = 0; i < plan.size(); ++i) {
+		auto const& old = *originals[i];
+		auto const& row = plan[i];
+		if (row.Start == old.Start && row.End == old.End) continue;
+		edits.push_back(i);
+		auto result = studio::qc::validate(row.Start, row.End, fps, frame_count);
+		if (result == studio::qc::Kind::Valid) continue;
+		if (++rejected > 5) continue;
+		detail << wxString::FromUTF8("\n第 ") << old.Row + 1 << wxString::FromUTF8(" 行   ")
+		       << to_wx(old.Start.GetAssFormatted()) << to_wx(" – ") << to_wx(old.End.GetAssFormatted())
+		       << to_wx("  →  ") << to_wx(row.Start.GetAssFormatted()) << to_wx(" – ")
+		       << to_wx(row.End.GetAssFormatted()) << wxString::FromUTF8(
+		           result == studio::qc::Kind::Invisible ? "  显示 0 帧" : "  时长非正");
+	}
+	if (rejected) {
+		wxString message = wxString::FromUTF8("有 ");
+		message << rejected << wxString::FromUTF8(" 行将无法显示，整批保持原样。") << detail;
+		if (rejected > 5) message << wxString::FromUTF8("\n仅列出前 5 行。");
+		message << wxString::FromUTF8("\n\n请缩小吸附范围、关闭关键帧吸附或调整处理选区后再试。");
+		wxMessageBox(message, wxString::FromUTF8("时间后处理 · 短句保护"), wxOK | wxICON_WARNING, &d);
+		return false;
+	}
+	for (size_t i : edits) {
+		originals[i]->Start = plan[i].Start;
+		originals[i]->End = plan[i].End;
+	}
+	if (!edits.empty()) c->ass->Commit(_("timing processor"), AssFile::COMMIT_DIAG_TIME);
+	return true;
 }
 }
 
 void ShowTimingProcessorDialog(agi::Context *c) {
+	auto *editor = c->textSelectionController->GetControl();
+	if (editor && osx::ime::is_preedit(editor)) {
+		c->frame->StatusTimeout(to_wx("请先完成选词或取消正在输入的文字"), 2500);
+		return;
+	}
+	if (studio::audio::HasPending(c->audioController->GetTimingController()) ||
+	    (!OPT_GET("Audio/Auto/Commit")->GetBool() && c->karaoke && c->karaoke->IsEnabled())) {
+		c->frame->StatusTimeout(to_wx("请先提交或复原手动打轴修改，并退出手动卡拉 OK 模式"), 4000);
+		return;
+	}
 	DialogTimingProcessor(c).d.ShowModal();
 }

@@ -35,19 +35,235 @@
 #include "../ass_file.h"
 #include "../async_video_provider.h"
 #include "../audio_controller.h"
+#include "../audio_karaoke.h"
+#include "../audio_studio.h"
 #include "../audio_timing.h"
+#include "../compat.h"
 #include "../dialogs.h"
+#include "../frame_main.h"
 #include "../include/aegisub/context.h"
 #include "../libresrc/libresrc.h"
+#include "../options.h"
 #include "../project.h"
 #include "../selection_controller.h"
+#include "../subs_controller.h"
+#include "../text_selection_controller.h"
+#include "../timing_qc.h"
+#include "../utils.h"
 #include "../video_controller.h"
 
-
 #include <algorithm>
+#include <map>
+#include <set>
+#include <tuple>
+#include <wx/button.h>
+#include <wx/dialog.h>
+#include <wx/listbox.h>
+#include <wx/sizer.h>
+#include <wx/stattext.h>
+#include <wx/stc/stc.h>
 
 namespace {
 using cmd::Command;
+
+namespace qc = studio::qc;
+
+// Ignore a decision only for the same pair with exactly the reviewed timings.
+// Grid row numbers and pointers can both change after an undo.
+auto issue_key(qc::Issue const& issue) {
+	auto const& a = issue.previous;
+	auto const& b = issue.target;
+	return std::make_tuple(issue.kind, a.id, a.start, a.end, b.id, b.start, b.end, issue.frame);
+}
+
+struct QcSession {
+	std::set<decltype(issue_key(qc::Issue{}))> ignored;
+	agi::signal::Connection opened, timecodes;
+	explicit QcSession(agi::Context *c)
+	: opened(c->subsController->AddFileOpenListener([this] { ignored.clear(); }))
+	, timecodes(c->project->AddTimecodesListener([this] { ignored.clear(); })) { }
+};
+
+QcSession& qc_session(agi::Context *c) {
+	static std::map<FrameMain*, QcSession> sessions;
+	auto [it, added] = sessions.try_emplace(c->frame, c);
+	if (added) {
+		c->frame->Bind(wxEVT_DESTROY, [frame = c->frame](wxWindowDestroyEvent& e) {
+			if (e.GetWindow() == frame) sessions.erase(frame);
+			e.Skip();
+		});
+	}
+	return it->second;
+}
+
+wxString describe_issue(qc::Issue const& issue, bool timed) {
+	wxString label = to_wx(agi::Time(issue.time).GetAssFormatted()) + to_wx("    第 ");
+	if (issue.previous.index >= 0) label << issue.previous.index + 1 << to_wx(" → ");
+	label << issue.target.index + 1 << to_wx(" 行    ");
+	switch (issue.kind) {
+		case qc::Kind::Gap: label << to_wx(timed ? "空 1 帧" : "短间隔"); break;
+		case qc::Kind::Overlap: label << to_wx(timed ? "重叠 1 帧" : "短重叠"); break;
+		case qc::Kind::InvalidTime: label << to_wx("时长非正"); break;
+		case qc::Kind::Invisible: label << to_wx("显示 0 帧"); break;
+		default: break;
+	}
+	label << to_wx("  ·  ") << issue.ms << " ms";
+	if (issue.frame >= 0) label << to_wx("  ·  第 ") << issue.frame << to_wx(" 帧");
+	return label;
+}
+
+bool qc_ready(agi::Context *c) {
+	auto *editor = c->textSelectionController->GetControl();
+	if (editor && osx::ime::is_preedit(editor)) {
+		c->frame->StatusTimeout(to_wx("请先完成选词或取消正在输入的文字"), 2500);
+		return false;
+	}
+	if (studio::audio::HasPending(c->audioController->GetTimingController()) ||
+	    (!OPT_GET("Audio/Auto/Commit")->GetBool() && c->karaoke && c->karaoke->IsEnabled())) {
+		c->frame->StatusTimeout(to_wx("请先提交或复原手动打轴修改，并退出手动卡拉 OK 模式"), 4000);
+		return false;
+	}
+	return true;
+}
+
+// This is a read-only list. Choosing a row never modifies a caption.
+int choose_issue(agi::Context *c, std::vector<qc::Issue> const& issues, int first,
+                 QcSession& session, wxString const& style, bool timed) {
+	wxDialog d(c->parent, wxID_ANY, to_wx("智能闪帧检查"), wxDefaultPosition, wxDefaultSize,
+	           wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+	auto *layout = new wxBoxSizer(wxVERTICAL);
+	auto *heading = new wxStaticText(&d, wxID_ANY, to_wx("样式  ") + style +
+		to_wx(timed ? "    ·    按当前时间码检查" : "    ·    无时间码，按 100 毫秒以内的间隔和重叠提示"));
+	layout->Add(heading, 0, wxEXPAND | wxALL, 12);
+	auto *box = new wxListBox(&d, wxID_ANY, wxDefaultPosition, wxSize(640, 250), 0, nullptr,
+	                          wxLB_SINGLE | wxLB_HSCROLL);
+	layout->Add(box, 1, wxEXPAND | wxLEFT | wxRIGHT, 12);
+	auto *summary = new wxStaticText(&d, wxID_ANY, " ", wxDefaultPosition,
+	                                 wxDefaultSize, wxST_NO_AUTORESIZE);
+	layout->Add(summary, 0, wxEXPAND | wxALL, 12);
+	auto *buttons = new wxBoxSizer(wxHORIZONTAL);
+	auto *play = new wxButton(&d, wxID_ANY, to_wx("试听此处"));
+	auto *ignore = new wxButton(&d, wxID_ANY, to_wx("暂时忽略"));
+	auto *cancel = new wxButton(&d, wxID_CANCEL, to_wx("关闭"));
+	auto *go = new wxButton(&d, wxID_OK, to_wx("定位"));
+	buttons->Add(play, 0, wxRIGHT, 6);
+	buttons->Add(ignore);
+	buttons->AddStretchSpacer();
+	buttons->Add(cancel, 0, wxRIGHT, 6);
+	buttons->Add(go);
+	layout->Add(buttons, 0, wxEXPAND | wxBOTTOM | wxLEFT | wxRIGHT, 12);
+	go->SetDefault();
+	play->Enable(c->project->AudioProvider() != nullptr);
+	auto ignored = [&](int i) { return session.ignored.contains(issue_key(issues[i])); };
+	auto label = [&](int i) {
+		return (ignored(i) ? to_wx("已忽略   ") : wxString{}) + describe_issue(issues[i], timed);
+	};
+	auto update = [&] {
+		int n = box->GetSelection();
+		if (n == wxNOT_FOUND) return;
+		ignore->SetLabel(to_wx(ignored(n) ? "恢复检查" : "暂时忽略"));
+		int count = 0;
+		for (auto const& item : issues) count += session.ignored.contains(issue_key(item));
+		wxString status;
+		status << static_cast<int>(issues.size()) << to_wx(" 处疑点，已忽略 ") << count
+		       << to_wx(" 处。忽略只在本次打开期间生效。");
+		summary->SetLabel(status);
+	};
+	for (int i = 0; i < int(issues.size()); ++i) box->Append(label(i));
+	box->SetSelection(first);
+	update();
+	box->Bind(wxEVT_LISTBOX, [&](wxCommandEvent&) { update(); });
+	box->Bind(wxEVT_LISTBOX_DCLICK, [&](wxCommandEvent&) { d.EndModal(wxID_OK); });
+	play->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
+		int n = box->GetSelection();
+		if (n != wxNOT_FOUND) studio::audio::PlayBoundary(c, issues[n].time);
+	});
+	ignore->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
+		int n = box->GetSelection();
+		if (n == wxNOT_FOUND) return;
+		auto key = issue_key(issues[n]);
+		if (!session.ignored.erase(key)) session.ignored.insert(key);
+		box->SetString(n, label(n));
+		box->SetSelection(n);
+		update();
+		box->SetFocus();
+	});
+	d.SetSizerAndFit(layout);
+	d.CenterOnParent();
+	box->SetFocus();
+	return d.ShowModal() == wxID_OK ? box->GetSelection() : wxNOT_FOUND;
+}
+
+struct time_qc final : public Command {
+	bool list;
+	explicit time_qc(bool list) : list(list) { }
+	CMD_NAME(list ? "time/qc/list" : "time/qc/next")
+	wxString StrMenu(const agi::Context *) const override {
+		return to_wx(list ? "智能闪帧检查…" : "下一处闪帧疑点并试听");
+	}
+	wxString StrDisplay(const agi::Context *c) const override { return StrMenu(c); }
+	wxString StrHelp() const override {
+		return to_wx("检查当前样式的空一帧、重叠一帧、零帧和非正时长，跳过注释。没有时间码时只检查毫秒。");
+	}
+	void operator()(agi::Context *c) override {
+		auto *current = c->selectionController->GetActiveLine();
+		if (!current || !qc_ready(c)) return;
+		auto *editor = c->textSelectionController->GetControl();
+		bool keep_focus = editor && editor->HasFocus();
+		auto const& fps = c->project->Timecodes();
+		bool timed = fps.IsLoaded();
+		auto *video = c->project->VideoProvider();
+		int frame_count = video ? video->GetFrameCount() : 0;
+		auto row = [](AssDialogue const& l) -> qc::Row { return {l.Id, l.Row, l.Start, l.End}; };
+		auto anchor = row(*current);
+		auto style = current->Style;
+		std::vector<qc::Row> rows;
+		for (auto const& line : c->ass->Events)
+			if (!line.Comment && line.Style == style) rows.push_back(row(line));
+		auto issues = qc::scan(std::move(rows), fps, frame_count);
+		if (issues.empty()) {
+			c->frame->StatusTimeout(to_wx(timed ? "此样式没有单帧空隙、单帧重叠或零帧疑点"
+			                                      : "未载入时间码。此样式没有非正时长或 100 毫秒以内的短间隔、短重叠"), 4000);
+			return;
+		}
+		auto& session = qc_session(c);
+		int chosen = -1;
+		for (int i = 0; i < int(issues.size()); ++i) {
+			if (session.ignored.contains(issue_key(issues[i]))) continue;
+			if (chosen < 0) chosen = i;
+			if (qc::earlier(anchor, issues[i].target)) { chosen = i; break; }
+		}
+		if (list) {
+			chosen = choose_issue(c, issues, std::max(0, chosen), session, to_wx(style.get()), timed);
+			if (chosen == wxNOT_FOUND || !qc_ready(c)) return;
+		}
+		else if (chosen < 0) {
+			c->frame->StatusTimeout(to_wx("本样式的疑点均已忽略，可在「智能闪帧检查」里恢复"), 3000);
+			return;
+		}
+		auto const& issue = issues[chosen];
+		auto found = std::find_if(c->ass->Events.begin(), c->ass->Events.end(), [&](auto const& line) {
+			return line.Id == issue.target.id && !line.Comment && line.Style == style &&
+			       line.Start == issue.target.start && line.End == issue.target.end;
+		});
+		if (found == c->ass->Events.end()) {
+			c->frame->StatusTimeout(to_wx("字幕发生变化，请重新检查"), 3000);
+			return;
+		}
+		c->videoController->Stop();
+		if (c->audioController->IsPlaying()) c->audioController->Stop();
+		c->selectionController->SetSelectionAndActive({&*found}, &*found);
+		if (c->project->VideoProvider()) {
+			if (issue.frame >= 0) c->videoController->JumpToFrame(issue.frame);
+			else c->videoController->JumpToTime(issue.time);
+		}
+		if (keep_focus && !editor->HasFocus()) editor->SetFocus();
+		if (!list && c->project->AudioProvider()) studio::audio::PlayBoundary(c, issue.time);
+		wxString status = timed ? wxString{} : to_wx("无时间码，仅按毫秒提示    ");
+		status += describe_issue(issue, timed);
+		c->frame->StatusTimeout(status, 5000);
+	}
+};
 
 struct validate_video_loaded : public Command {
 	CMD_TYPE(COMMAND_VALIDATE)
@@ -376,6 +592,8 @@ struct time_prev final : public Command {
 
 namespace cmd {
 	void init_time() {
+		reg(std::make_unique<time_qc>(true));
+		reg(std::make_unique<time_qc>(false));
 		reg(std::make_unique<time_add_lead_both>());
 		reg(std::make_unique<time_add_lead_in>());
 		reg(std::make_unique<time_add_lead_out>());
