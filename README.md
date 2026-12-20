@@ -1,3 +1,29 @@
+# Aegisub Studio 2
+
+A macOS fork of [TypesettingTools/Aegisub](https://github.com/TypesettingTools/Aegisub) based on [v3.5.1](https://github.com/TypesettingTools/Aegisub/tree/v3.5.1). Studio adds native dialogue timing, Chinese IME support and review tools. This is an independent preview maintained in this fork.
+
+这是面向 macOS 的非官方试用版。重点改进连续打轴、中文输入、改稿和返校。使用时打开菜单栏的 **校对**。目前验证环境为 Intel Mac，使用独立的 `Aegisub Studio 2` 配置目录。
+
+[使用与限制](studio/README.md) · [macOS 构建](studio/macos/README.md) · [回归测试](studio/tests/run.py) · [提交记录](https://github.com/leinamida/Aegisub-Studio/commits/studio-2/)
+
+| 场景 | 快捷键 | 操作 |
+| --- | --- | --- |
+| 两句接缝 | `⌘⌥L` · `⌘⌥1 / 2` | 开关联动拖动，或把两句切点提前、推后一帧 |
+| 听入点和出点 | `⌘⌥B / E` | 连续听切点两侧各 350 毫秒 |
+| 校对断句 | `⌘⌥J / U` | 把句尾挪到下句，或把句首挪到上句，保留原时间 |
+| 不停播做标记 | `⌘⌥3 / 4 / 5 / 6` | 标记翻译、时间轴、没听清或屏字 |
+| 返校 | `⌘⌥R / N / P` | 看修改记录、跳下一处、只回放改过的地方 |
+| 查闪帧 | `⌘⇧G` · `⌘⌥G` | 看清单，或跳到下一处疑点并试听 |
+
+**构建前请读 [Studio 构建说明](studio/macos/README.md)**。本分支依赖配套的 wxWidgets 3.4.0 Cocoa 补丁。下面保留了上游文档，其中通用 macOS 步骤没有这个补丁。
+
+- `studio-2` 是本分支，`master` 保留上游代码。查看[相对官方基线的改动](https://github.com/leinamida/Aegisub-Studio/compare/088ca6caa878209e279871f8897273f49342372b...studio-2)。
+- 本仓库发布源码和合成测试，不包含个人项目、用户配置或预编译应用。请参阅 [Aegisub 许可](LICENCE)和 [wxWidgets 许可](studio/patches/wxWidgets-LICENCE.txt)。
+
+---
+
+## Upstream README
+
 # Aegisub
 
 For binaries and general information [see the homepage](http://aegisub.org).
