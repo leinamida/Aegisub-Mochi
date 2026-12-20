@@ -85,8 +85,8 @@ void Path::FillPlatformSpecificPaths() {
 
 #else
 	agi::fs::path app_support = agi::util::GetApplicationSupportDirectory();
-	SetToken("?user", app_support/"Aegisub Studio");
-	SetToken("?local", app_support/"Aegisub Studio");
+	SetToken("?user", app_support/"Aegisub Studio 2");
+	SetToken("?local", app_support/"Aegisub Studio 2");
 	SetToken("?data", agi::util::GetBundleSharedSupportDirectory());
 	SetToken("?dictionary", Decode("?data/dictionaries"));
 #endif

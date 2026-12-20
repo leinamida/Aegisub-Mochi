@@ -257,7 +257,7 @@ void FrameMain::UpdateTitle() {
 	newTitle << " - Aegisub " << GetAegisubLongVersionString();
 #else
 	if (newTitle.empty()) newTitle = wxString::FromUTF8("未命名");
-	newTitle << wxString::FromUTF8(" · Studio 试用版");
+	newTitle << wxString::FromUTF8(" · Studio 2 试用版");
 #endif
 
 #if defined(__WXMAC__)

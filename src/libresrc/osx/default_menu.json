@@ -68,6 +68,19 @@
         { "command" : "tool/line/select" }
     ],
     "main/proofread" : [
+        { "submenu" : "main/proofread/audio", "text" : "双句打轴与试听" },
+        { "command" : "time/qc/next" },
+        { "command" : "time/qc/list" },
+        {},
+        { "submenu" : "main/proofread/mark", "text" : "播放中标记" },
+        { "command" : "studio/review/list" },
+        { "command" : "studio/review/next" },
+        { "command" : "studio/review/play" },
+        { "command" : "studio/review/reset" },
+        {},
+        { "command" : "edit/line/word/prev" },
+        { "command" : "edit/line/word/next" },
+        {},
         { "command" : "grid/line/prev/style" },
         { "command" : "grid/line/next/style" },
         {},
@@ -79,6 +92,24 @@
         { "command" : "edit/line/split/smart_video" },
         {},
         { "command" : "video/opt/autoscroll" }
+    ],
+    "main/proofread/audio" : [
+        { "command" : "audio/studio/link" },
+        { "command" : "audio/studio/labels" },
+        { "command" : "audio/studio/snap" },
+        { "command" : "audio/studio/preview" },
+        {},
+        { "command" : "audio/studio/hear/start" },
+        { "command" : "audio/studio/hear/end" },
+        {},
+        { "command" : "audio/studio/cut/earlier" },
+        { "command" : "audio/studio/cut/later" }
+    ],
+    "main/proofread/mark" : [
+        { "command" : "studio/mark/translation" },
+        { "command" : "studio/mark/timing" },
+        { "command" : "studio/mark/audio" },
+        { "command" : "studio/mark/sign" }
     ],
     "main/window" : [
         { "command" : "app/minimize" },
