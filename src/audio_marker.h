@@ -102,6 +102,8 @@ public:
 		wxString text;
 		/// Range which this label applies to
 		TimeRange range;
+		/// The current dialogue has first choice of space in the upper lane.
+		bool active = false;
 	};
 
 	/// @brief Get labels in a time range

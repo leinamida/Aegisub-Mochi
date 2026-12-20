@@ -230,6 +230,9 @@ void Video(wxTreebook *book, Preferences *parent) {
 	p->OptionChoice(general, _("Screenshot save path"), scr_res, "Path/Screenshot");
 
 	auto resolution = p->PageSizer(_("Script Resolution"));
+	p->OptionChoice(resolution, to_wx("新建空白字幕时"),
+		{to_wx("合并询问一次"), to_wx("自动匹配视频"), to_wx("沿用下方分项设置")},
+		"Studio/Match New Video");
 	wxControl *autocb = p->OptionAdd(resolution, _("Use resolution of first video opened"), "Subtitle/Default Resolution/Auto");
 	p->CellSkip(resolution);
 	p->DisableIfChecked(autocb,

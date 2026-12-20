@@ -48,6 +48,7 @@
 
 #include <libaegisub/ass/time.h>
 #include <libaegisub/audio/provider.h>
+#include <libaegisub/character_count.h>
 
 #include <algorithm>
 
@@ -631,6 +632,7 @@ void AudioDisplay::ScrollPixelToLeft(int pixel_position)
 	if (pixel_position < 0)
 		pixel_position = 0;
 
+	if (pixel_position != scroll_left) InvalidateLabels();
 	scroll_left = pixel_position;
 	scrollbar->SetPosition(scroll_left);
 	timeline->SetPosition(scroll_left);
@@ -701,6 +703,7 @@ void AudioDisplay::SetZoomLevel(int new_zoom_level)
 	double cursor_pos = track_cursor_pos >= 0 ? track_cursor_pos - scroll_left : client_width / 2.0;
 	double cursor_time = (scroll_left + cursor_pos) * ms_per_pixel;
 
+	InvalidateLabels();
 	ms_per_pixel = new_ms_per_pixel;
 	pixel_audio_width = std::max(1, int(GetDuration() / ms_per_pixel));
 
@@ -841,6 +844,7 @@ void AudioDisplay::OnPaint(wxPaintEvent&)
 	wxAutoBufferedPaintDC dc(this);
 
 	wxRect audio_bounds(0, audio_top, GetClientSize().GetWidth(), audio_height);
+	bool redraw_audio = false;
 	bool redraw_scrollbar = false;
 	bool redraw_timeline = false;
 
@@ -860,11 +864,18 @@ void AudioDisplay::OnPaint(wxPaintEvent&)
 
 			PaintAudio(dc, updtime, updrect);
 			PaintMarkers(gcdc, updtime);
-			PaintLabels(dc, updtime);
+			redraw_audio = true;
 		}
 	}
 
-	if (track_cursor_pos >= 0)
+	// Keep the thin playhead behind the lettering when it crosses a cue.
+	if (track_cursor_pos >= 0) {
+		wxDCPenChanger penchanger(dc, wxPen(*wxWHITE));
+		int x = track_cursor_pos - scroll_left;
+		dc.DrawLine(x, audio_top, x, audio_top + audio_height);
+	}
+	if (redraw_audio) PaintLabels(dc);
+	if (track_cursor_pos >= 0 && !track_cursor_label.empty())
 		PaintTrackCursor(dc);
 
 	if (redraw_scrollbar)
@@ -936,43 +947,153 @@ void AudioDisplay::PaintFoot(wxDC &dc, int marker_x, int dir)
 	dc.DrawPolygon(3, foot_bot, marker_x, audio_top+audio_height);
 }
 
-void AudioDisplay::PaintLabels(wxDC &dc, TimeRange updtime)
-{
+void AudioDisplay::InvalidateLabels() {
+	labels_dirty = true;
+	dialogue_labels.clear();
+	UpdateLabelTip(wxPoint(-1, -1));
+}
+
+void AudioDisplay::UpdateLabelTip(wxPoint pos) {
+#if wxUSE_TOOLTIPS
+	for (auto const& label : dialogue_labels) {
+		if (label.bounds.Contains(pos)) {
+			if (GetToolTipText() != label.full) SetToolTip(label.full);
+			return;
+		}
+	}
+	if (GetToolTip()) UnsetToolTip();
+#endif
+}
+
+namespace {
+// Fit on grapheme boundaries, not byte or UTF-16 boundaries. Limit the work
+// passed to the platform text shaper for pathological lines of pasted text.
+wxString FitDialogueLabel(wxDC &dc, wxString const& full, int available) {
+	auto raw = from_wx(full);
+	size_t high = std::min<size_t>(raw.size(), 256);
+	if (agi::IndexOfCharacter(raw, high) == raw.size() && dc.GetTextExtent(full).x <= available)
+		return full;
+	auto const dots = to_wx("…");
+	if (dc.GetTextExtent(dots).x > available) return {};
+	auto prefix = [&](size_t count) {
+		return wxString::FromUTF8(raw.data(), agi::IndexOfCharacter(raw, count)) + dots;
+	};
+	size_t low = 0;
+	while (low < high) {
+		size_t mid = (low + high + 1) / 2;
+		if (dc.GetTextExtent(prefix(mid)).x <= available) low = mid;
+		else high = mid - 1;
+	}
+	// A partial row number could identify an entirely different subtitle.
+	auto number_end = raw.find("  ");
+	if (agi::IndexOfCharacter(raw, low) < number_end) return dots;
+	return prefix(low);
+}
+}
+
+void AudioDisplay::LayoutDialogueLabels(wxDC &dc, TimeRange visible) {
+	labels_dirty = false;
+	dialogue_labels.clear();
 	std::vector<AudioLabelProvider::AudioLabel> labels;
-	controller->GetTimingController()->GetLabels(updtime, labels);
+	controller->GetTimingController()->GetLabels(visible, labels);
 	if (labels.empty()) return;
 
+	// Reserve the active caption first. Lay out its neighbours in time order
+	// even in unsorted scripts. A second lane can borrow a little space from
+	// either side of a short cue without covering another caption.
+	std::stable_sort(labels.begin(), labels.end(), [](auto const& a, auto const& b) {
+		if (a.active != b.active) return a.active;
+		return a.range.begin() < b.range.begin();
+	});
+	int const width = GetClientSize().x;
+	int const pitch = std::max(dc.GetCharHeight(), dc.GetTextExtent(to_wx("▶ #8 字…")).y) + 3;
+	// Leave space for the cursor timestamp even when the panel is shallow.
+	bool const two_rows = audio_height >= 3 * pitch + 5;
+	if (audio_height < pitch + 5 || width < 8) return;
+	int next_x[2] = {3, 3};
+	wxRect reserved;
+	for (auto& label : labels) {
+		int left = std::max(0, RelativeXFromTime(label.range.begin()));
+		int right = std::min(width, RelativeXFromTime(label.range.end()));
+		if (right < left || (right == left && !label.active)) continue;
+		int center = (left + right) / 2;
+		struct Slot {
+			int x, end;
+			int size() const { return end - x; }
+		};
+		auto slot = [&](int row, int extra) {
+			Slot s{std::max(next_x[row], left + 3 - extra), std::min(width - 3, right - 3 + extra)};
+			if (!row && !reserved.IsEmpty()) {
+				if (center < reserved.x) s.end = std::min(s.end, reserved.x - 4);
+				else s.x = std::max(s.x, reserved.GetRight() + 5);
+			}
+			// Never displace a caption entirely outside its time span.
+			if (!label.active && (s.x >= right || s.end <= left)) s.end = s.x;
+			return s;
+		};
+		int row = 0;
+		auto space = slot(0, label.active ? 34 : 0);
+		if (!label.active && two_rows) {
+			auto below = slot(1, 12);
+			if (below.size() > space.size() &&
+			    (space.size() <= 0 || label.text.size() > 256 || dc.GetTextExtent(label.text).x > space.size())) {
+				space = below;
+				row = 1;
+			}
+		}
+		if (space.size() <= 0) continue;
+		auto preview = FitDialogueLabel(dc, label.text, space.size());
+		if (preview.empty()) continue;
+		wxSize size = dc.GetTextExtent(preview);
+		if (size.x > space.size() || size.y >= pitch) continue;
+		int x = std::clamp(center - size.x / 2, space.x, space.end - size.x);
+		int y = audio_top + 4 + pitch * row;
+		wxRect bounds(x, y, size.x + 1, size.y + 1);
+		if (bounds.GetBottom() >= audio_top + audio_height) continue;
+		if (label.active) reserved = bounds;
+		else next_x[row] = bounds.GetRight() + 5;
+		dialogue_labels.push_back({bounds, std::move(preview), std::move(label.text), label.active});
+	}
+}
+
+void AudioDisplay::PaintLabels(wxDC &dc) {
+	auto *timing = controller->GetTimingController();
+	if (!timing || audio_height <= 0 || GetClientSize().x <= 0) return;
+	// A playback cursor invalidates narrow strips. Always use the same layout
+	// for the entire viewport, or neighbours will jump between lanes.
+	TimeRange visible(TimeFromRelativeX(0), TimeFromRelativeX(GetClientSize().x));
 	wxDCFontChanger fc(dc);
 	wxFont font = dc.GetFont();
 	font.SetWeight(wxFONTWEIGHT_BOLD);
 	fc.Set(font);
-	dc.SetTextForeground(*wxWHITE);
-	for (auto const& label : labels)
-	{
-		wxSize extent = dc.GetTextExtent(label.text);
-		int left = RelativeXFromTime(label.range.begin());
-		int width = AbsoluteXFromTime(label.range.length());
-
-		if (width <= 0) continue;
-		int x = left + std::max(0, (width - extent.GetWidth()) / 2);
-		int y = audio_top + 4;
-		wxDCClipper clip(dc, wxRect(left, y, width, extent.GetHeight() + 1));
-		if (!context->karaoke || !context->karaoke->IsEnabled()) {
-			// Preserve legibility against both bright speech and dark silence.
-			dc.SetTextForeground(*wxBLACK);
-			dc.DrawText(label.text, x + 1, y + 1);
-			dc.SetTextForeground(*wxWHITE);
+	if (context->karaoke && context->karaoke->IsEnabled()) {
+		// Karaoke uses a strict syllable boundary, not dialogue captions.
+		std::vector<AudioLabelProvider::AudioLabel> labels;
+		timing->GetLabels(visible, labels);
+		dc.SetTextForeground(*wxWHITE);
+		for (auto const& label : labels) {
+			auto extent = dc.GetTextExtent(label.text);
+			int left = RelativeXFromTime(label.range.begin());
+			int width = AbsoluteXFromTime(label.range.length());
+			if (width <= 0) continue;
+			int y = audio_top + 4;
+			wxDCClipper clip(dc, wxRect(left, y, width, extent.y + 1));
+			dc.DrawText(label.text, left + std::max(0, (width - extent.x) / 2), y);
 		}
-		dc.DrawText(label.text, x, y);
+		return;
+	}
+	if (labels_dirty) LayoutDialogueLabels(dc, visible);
+	for (auto const& label : dialogue_labels) {
+		auto const& r = label.bounds;
+		if (!IsExposed(r)) continue;
+		dc.SetTextForeground(*wxBLACK);
+		dc.DrawText(label.preview, r.x + 1, r.y + 1);
+		dc.SetTextForeground(label.active ? *wxWHITE : wxColour(204, 220, 235));
+		dc.DrawText(label.preview, r.x, r.y);
 	}
 }
 
 void AudioDisplay::PaintTrackCursor(wxDC &dc) {
-	wxDCPenChanger penchanger(dc, wxPen(*wxWHITE));
-	dc.DrawLine(track_cursor_pos-scroll_left, audio_top, track_cursor_pos-scroll_left, audio_top+audio_height);
-
-	if (track_cursor_label.empty()) return;
-
 	wxDCFontChanger fc(dc);
 	wxFont font = dc.GetFont();
 	wxString face_name = FontFace("Audio/Track Cursor");
@@ -983,6 +1104,8 @@ void AudioDisplay::PaintTrackCursor(wxDC &dc) {
 
 	wxSize label_size(dc.GetTextExtent(track_cursor_label));
 	wxPoint label_pos(track_cursor_pos - scroll_left - label_size.x/2, audio_top + 2);
+	if (!dialogue_labels.empty())
+		label_pos.y = std::max(label_pos.y, audio_top + audio_height - label_size.y - 3);
 	label_pos.x = mid(2, label_pos.x, GetClientSize().GetWidth() - label_size.x - 2);
 
 	int old_bg_mode = dc.GetBackgroundMode();
@@ -1064,6 +1187,7 @@ void AudioDisplay::OnMouseEnter(wxMouseEvent&)
 
 void AudioDisplay::OnMouseLeave(wxMouseEvent&)
 {
+	UpdateLabelTip(wxPoint(-1, -1));
 	if (!controller->IsPlaying())
 		RemoveTrackCursor();
 }
@@ -1078,6 +1202,7 @@ void AudioDisplay::OnMouseEvent(wxMouseEvent& event)
 		return;
 	}
 
+	UpdateLabelTip(event.Moving() && !dragged_object ? event.GetPosition() : wxPoint(-1, -1));
 	if (event.IsButton())
 		SetFocus();
 
@@ -1199,6 +1324,7 @@ void AudioDisplay::OnKeyDown(wxKeyEvent& event)
 
 void AudioDisplay::OnSize(wxSizeEvent &)
 {
+	InvalidateLabels();
 	// We changed size, update the sub-controls' internal data and redraw
 	wxSize size = GetClientSize();
 
@@ -1283,6 +1409,7 @@ void AudioDisplay::OnAudioOpen(agi::AudioProvider *provider)
 
 void AudioDisplay::OnTimingController()
 {
+	InvalidateLabels();
 	if (audio_marker) {
 		scroll_timer.Stop();
 		SetDraggedObject(nullptr);
@@ -1292,7 +1419,7 @@ void AudioDisplay::OnTimingController()
 	{
 		timing_controller_connections = agi::signal::make_vector({
 			timing_controller->AddMarkerMovedListener(&AudioDisplay::OnMarkerMoved, this),
-			timing_controller->AddLabelChangedListener(&AudioDisplay::OnMarkerMoved, this),
+			timing_controller->AddLabelChangedListener([this] { InvalidateLabels(); OnMarkerMoved(); }),
 			timing_controller->AddUpdatedPrimaryRangeListener(&AudioDisplay::OnSelectionChanged, this),
 			timing_controller->AddUpdatedStyleRangesListener(&AudioDisplay::OnStyleRangesChanged, this),
 		});

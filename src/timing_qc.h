@@ -1,6 +1,7 @@
 // Studio timing logic shared by the time post-processor and the QC commands.
 #pragma once
 
+#include <libaegisub/ass/time.h>
 #include <libaegisub/vfr.h>
 #include <algorithm>
 #include <vector>
@@ -31,7 +32,8 @@ inline Kind validate(int start, int end, agi::vfr::Framerate const& fps, int fra
 }
 
 struct Row {
-	int id = -1, index = -1, start = 0, end = 0;
+	int id = -1, index = -1, start = 0, end = 0, layer = 0;
+	bool operator==(Row const&) const = default;
 };
 
 inline bool earlier(Row a, Row b) {
@@ -81,5 +83,55 @@ inline std::vector<Issue> scan(std::vector<Row> rows, agi::vfr::Framerate const&
 		}
 	}
 	return issues;
+}
+
+enum class Align { PreviousEnd, NextStart, Midpoint };
+
+struct Repair {
+	int cut;
+	const char *reason;
+	explicit operator bool() const { return reason == nullptr; }
+};
+
+// Rows are the current, non-comment lines in this style, in any grid order.
+// The change is confined to the two inner edges. A sparse VFR timeline may
+// have a surprisingly long one-frame gap, so always preview the actual cut.
+inline Repair plan(Issue const& issue, Align align, std::vector<Row> const& rows,
+                   agi::vfr::Framerate const& fps, int frame_count) {
+	if (!fps.IsLoaded())
+		return {0, "请先载入视频或时间码，再按帧修复。"};
+	if (issue.kind != Kind::Gap && issue.kind != Kind::Overlap)
+		return {0, "这一行需要单独调整时长，请定位后手动修改。"};
+	auto const& a = issue.previous;
+	auto const& b = issue.target;
+	if (a.layer != b.layer)
+		return {0, "两句图层不同，请确认是否需要同时显示。"};
+	if (a.start >= b.start || a.end >= b.end || a.id == b.id)
+		return {0, "两句起点相同或相互包含，请定位后手动修改。"};
+	int lo = std::min(a.end, b.start), hi = std::max(a.end, b.start);
+	bool left = false, right = false;
+	for (auto const& row : rows) {
+		if (row == a) left = true;
+		else if (row == b) right = true;
+		else if (row.id == a.id || row.id == b.id || row.start == a.start ||
+		         (row.start > a.start && row.start <= hi) ||
+		         (row.start <= hi && row.end > lo))
+			return {0, "附近有其他同样式字幕，无法确定唯一切点。"};
+	}
+	if (!left || !right || validate(a.start, a.end, fps, frame_count) != Kind::Valid ||
+	    validate(b.start, b.end, fps, frame_count) != Kind::Valid)
+		return {0, "字幕发生变化，请重新检查。"};
+	auto prev = display(a.start, a.end, fps, frame_count);
+	auto next = display(b.start, b.end, fps, frame_count);
+	int offset = issue.kind == Kind::Gap ? 1 : -1;
+	if (next.first - prev.last != 1 + offset || next.first - (offset > 0) != issue.frame)
+		return {0, "此处不再是单帧疑点，请重新检查。"};
+
+	int cut = align == Align::PreviousEnd ? b.start : align == Align::NextStart ? a.end :
+	          int(agi::Time(lo + (hi - lo) / 2));
+	if (validate(a.start, cut, fps, frame_count) != Kind::Valid ||
+	    validate(cut, b.end, fps, frame_count) != Kind::Valid)
+		return {0, "此方案会使一句字幕无法显示，请换一种修复方式。"};
+	return {cut, nullptr};
 }
 } // namespace studio::qc

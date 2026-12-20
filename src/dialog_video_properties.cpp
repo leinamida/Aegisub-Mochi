@@ -15,14 +15,21 @@
 //
 // Aegisub Project http://www.aegisub.org/
 
+#include "ass_dialogue.h"
 #include "ass_file.h"
 #include "async_video_provider.h"
+#include "compat.h"
+#include "dialogs.h"
 #include "include/aegisub/context.h"
 #include "format.h"
+#include "frame_main.h"
 #include "help_button.h"
 #include "options.h"
 #include "resolution_resampler.h"
+#include "subs_controller.h"
 
+#include <wx/button.h>
+#include <wx/checkbox.h>
 #include <wx/choicdlg.h>
 #include <wx/dialog.h>
 #include <wx/intl.h>
@@ -101,6 +108,118 @@ enum class YCbCrMatrixMismatchFix {
 	Ignore,
 	Set,
 };
+
+// Never infer "new" from the file's translated display name. Even an empty
+// saved file or one explicit header (including Matrix=None) is a real project.
+bool new_blank_script(agi::Context *c) {
+	auto &subs = *c->subsController;
+	auto &file = *c->ass;
+	if (subs.HasFilename() || subs.IsModified() || !subs.IsUndoStackEmpty() || !subs.IsRedoStackEmpty())
+		return false;
+	if (file.Events.empty() || &file.Events.front() != &file.Events.back() ||
+	    file.Events.front().Comment || !file.Events.front().Text.get().empty())
+		return false;
+	for (auto key : {"PlayResX", "PlayResY", "LayoutResX", "LayoutResY", "YCbCr Matrix"})
+		if (!file.GetScriptInfo(key).empty()) return false;
+	return true;
+}
+
+bool confirm_new_video(wxWindow *parent, wxString const& size, wxString const& layout,
+                       wxString const& matrix, wxString const& warning) {
+	wxDialog d(parent, wxID_ANY, to_wx("新建字幕 · 匹配视频"));
+	auto body = new wxBoxSizer(wxVERTICAL);
+	auto heading = new wxStaticText(&d, wxID_ANY, to_wx("按当前视频设置新字幕？"));
+	heading->SetFont(heading->GetFont().Bold());
+	body->Add(heading, 0, wxBOTTOM, 12);
+
+	auto fields = new wxFlexGridSizer(2, 6, 24);
+	auto field = [&](const char *name, wxString const& value) {
+		fields->Add(new wxStaticText(&d, wxID_ANY, to_wx(name)));
+		fields->Add(new wxStaticText(&d, wxID_ANY, value));
+	};
+	field("脚本分辨率", size);
+	field("布局分辨率", layout);
+	field("颜色矩阵", matrix);
+	body->Add(fields, 0, wxEXPAND);
+	if (!warning.empty())
+		body->Add(new wxStaticText(&d, wxID_ANY, warning), 0, wxTOP, 12);
+	body->Add(new wxStaticText(&d, wxID_ANY, to_wx("仅修改字幕属性，可以一次撤销。")), 0, wxTOP, 12);
+	auto remember = new wxCheckBox(&d, wxID_ANY, to_wx("以后新建空白字幕时自动匹配"));
+	remember->SetValue(OPT_GET("Studio/Match New Video")->GetInt() == 1);
+	remember->SetToolTip(to_wx("可在「首选项 → 视频 → 新建空白字幕时」恢复询问。\n自动匹配时仍会提示已启用的 HDR 或广色域警告。"));
+	body->Add(remember, 0, wxTOP, 12);
+
+	auto buttons = new wxStdDialogButtonSizer;
+	auto match = new wxButton(&d, wxID_OK, to_wx("匹配当前视频"));
+	buttons->AddButton(match);
+	buttons->AddButton(new wxButton(&d, wxID_CANCEL, to_wx("暂不匹配")));
+	buttons->Realize();
+	body->Add(buttons, 0, wxEXPAND | wxTOP, 16);
+	auto outer = new wxBoxSizer(wxVERTICAL);
+	outer->Add(body, 1, wxEXPAND | wxALL, 18);
+	d.SetSizerAndFit(outer);
+	d.CentreOnParent();
+	match->SetDefault();
+	if (d.ShowModal() != wxID_OK) return false;
+	OPT_SET("Studio/Match New Video")->SetInt(remember->GetValue() ? 1 : 0);
+	return true;
+}
+
+// true also covers an explicit skip. Falling through then would bring back
+// the individual prompts and change PlayRes even after pressing Escape.
+bool match_new_video(agi::Context *c, const AsyncVideoProvider *video) {
+	auto mode = OPT_GET("Studio/Match New Video")->GetInt();
+	if ((mode != 0 && mode != 1) || !video->ShouldSetVideoProperties() || !new_blank_script(c))
+		return false;
+
+	auto [width, height] = video->GetDisplayResolution();
+	auto [cm, cr] = video->GetRealColorSpace();
+	bool untagged = cm == agi::ycbcr_matrix::Unspecified;
+	ycbcr::guess_colorspace(cm, cr, video->GetWidth(), video->GetHeight());
+	auto matrix = ycbcr::Header(cm, cr).to_best_practice_string();
+
+	// Respect explicit "never" preferences. For new files the script and
+	// video resolutions agree, so SetToPlayRes is equivalent to Set.
+	auto layout_action = static_cast<MissingLayoutResAction>(OPT_GET("Video/No LayoutRes in Script")->GetInt());
+	auto matrix_action = static_cast<MissingYCbCrMatrixAction>(OPT_GET("Video/No YCbCr Matrix in Script")->GetInt());
+	bool set_layout = layout_action != MissingLayoutResAction::Ignore;
+	bool set_matrix = matrix_action != MissingYCbCrMatrixAction::Ignore;
+	bool warn_hdr = video->IsHDRorWCG() && OPT_GET("Video/HDR Video Warning")->GetBool();
+	wxString warning;
+	if (untagged && OPT_GET("Video/Untagged Matrix Warning")->GetBool())
+		warning = to_wx("视频未标注颜色矩阵，其他播放器的颜色可能不同。");
+	if (warn_hdr) {
+		if (!warning.empty()) warning += "\n";
+		warning += to_wx("HDR 或广色域视频的字幕颜色可能与画面不一致。");
+	}
+
+	bool prompt = mode == 0 && (layout_action == MissingLayoutResAction::Prompt ||
+		matrix_action == MissingYCbCrMatrixAction::Prompt || !warning.empty());
+	if (prompt || warn_hdr) {
+		auto size = wxString::Format(to_wx("%d × %d"), width, height);
+		auto unset = to_wx("按偏好留空");
+		auto color = to_wx(matrix);
+		if (untagged) color += to_wx("（估算）");
+		if (!confirm_new_video(c->parent, size, set_layout ? size : unset,
+		                       set_matrix ? color : unset, warning)) return true;
+		// Event handlers run inside ShowModal. Do not overwrite an edit made
+		// while the confirmation was open.
+		if (!new_blank_script(c)) return true;
+	}
+
+	auto &file = *c->ass;
+	file.SetScriptInfo("PlayResX", std::to_string(width));
+	file.SetScriptInfo("PlayResY", std::to_string(height));
+	if (set_layout) {
+		file.SetScriptInfo("LayoutResX", std::to_string(width));
+		file.SetScriptInfo("LayoutResY", std::to_string(height));
+	}
+	if (set_matrix) file.SetScriptInfo("YCbCr Matrix", matrix);
+	file.Commit(to_wx("匹配当前视频"), AssFile::COMMIT_SCRIPTINFO);
+	if (mode == 1 && !warn_hdr && !warning.empty() && c->frame)
+		c->frame->StatusTimeout(warning, 10000);
+	return true;
+}
 
 
 bool check_ar_changed(int sx, int sy, int vx, int vy) {
@@ -512,7 +631,10 @@ bool update_layout_res(AssFile *file, const AsyncVideoProvider *new_provider, wx
 
 }
 
-void UpdateVideoProperties(AssFile *file, const AsyncVideoProvider *new_provider, wxWindow *parent) {
+void UpdateVideoProperties(agi::Context *c, const AsyncVideoProvider *new_provider) {
+	if (match_new_video(c, new_provider)) return;
+	auto file = c->ass.get();
+	auto parent = c->parent;
 	if (update_ycbcr_matrix(file, new_provider, parent))
 		file->Commit(_("change ycbcr matrix"), AssFile::COMMIT_SCRIPTINFO);
 

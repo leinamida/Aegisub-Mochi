@@ -112,5 +112,43 @@ int main() {
 	auto vfr=scan({{1,0,0,160},{2,1,170,280}},variable,6);
 	check(vfr.size()==1 && vfr[0].frame==3 && vfr[0].time==160, "variable frame durations");
 	check(scan({},unloaded,0).empty(),"empty project");
+	std::vector<Row> rehearsal{{1,0,5000,7000},{2,1,7040,9440},{3,2,9400,12000}};
+	auto pair = scan(rehearsal,fps,300);
+	check(pair.size()==2 && pair[0].frame==175 && pair[1].frame==235,"both practice defects");
+	for (auto choice : {Align::PreviousEnd, Align::NextStart, Align::Midpoint}) {
+		auto version = rehearsal;
+		auto gap = plan(pair[0],choice,version,fps,300);
+		int expected = choice == Align::PreviousEnd ? 7040 : choice == Align::NextStart ? 7000 : 7020;
+		check(gap && gap.cut==expected,"gap resolves to selected cut");
+		version[0].end = version[1].start = gap.cut;
+		auto left = scan(version,fps,300);
+		check(left.size()==1 && left[0].kind==Kind::Overlap,"rescan preserves independent overlap");
+		auto overlap = plan(left[0],choice,version,fps,300);
+		expected = choice == Align::PreviousEnd ? 9400 : choice == Align::NextStart ? 9440 : 9420;
+		check(overlap && overlap.cut==expected,"overlap resolves to selected cut");
+		version[1].end = version[2].start = overlap.cut;
+		check(scan(version,fps,300).empty(),"accepted pair no longer flashes");
+		check(!plan(pair[0],choice,version,fps,300),"stale issue cannot be replayed");
+	}
+	check(!plan(pair[0],Align::Midpoint,rehearsal,unloaded,0),"no invented FPS for auto-fix");
+	check(!plan(r[2],Align::Midpoint,rows,fps,300),"standalone zero-frame line needs manual timing");
+	auto blocked = rehearsal;
+	blocked[1].layer = 1;
+	check(!plan(scan(blocked,fps,300).front(),Align::Midpoint,blocked,fps,300),"different layers protected");
+	blocked = rehearsal;
+	blocked.push_back({4,3,6980,7030});
+	check(!plan(pair[0],Align::Midpoint,blocked,fps,300),"third line at seam protected");
+	blocked = {{1,0,0,1040},{2,1,1000,1070}};
+	auto short_pair = scan(blocked,fps,300);
+	check(short_pair.size()==1 && short_pair[0].kind==Kind::Overlap,"short pair overlaps one frame");
+	blocked[1].end = 1050;
+	check(!plan(short_pair[0],Align::Midpoint,blocked,fps,300),"changed end invalidates repair");
+	blocked = {{1,0,990,1040},{2,1,1000,2000}};
+	auto single = scan(blocked,fps,300).at(0);
+	check(!plan(single,Align::PreviousEnd,blocked,fps,300),"shrinking first line to zero frames rejected");
+	check(plan(single,Align::NextStart,blocked,fps,300).cut==1040,"safe alternative for short line");
+	blocked = {{1,0,0,160},{2,1,170,280}};
+	auto variable_cut = plan(vfr[0],Align::Midpoint,blocked,variable,6);
+	check(variable_cut && variable_cut.cut==170,"VFR midpoint uses ASS precision before validation");
 	std::cout << "QC CHECKS COMPLETE " << count << '\n';
 }

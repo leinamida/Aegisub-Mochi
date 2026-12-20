@@ -32,6 +32,7 @@
 /// @ingroup main_ui
 
 #include "frame_main.h"
+#include "command/studio_review.h"
 
 #include "include/aegisub/context.h"
 #include "include/aegisub/menu.h"
@@ -209,6 +210,7 @@ void FrameMain::InitContents() {
 	MainSizer = new wxBoxSizer(wxVERTICAL);
 	MainSizer->Add(new wxStaticLine(Panel),0,wxEXPAND,0);
 	MainSizer->Add(TopSizer,0,wxEXPAND,0);
+	MainSizer->Add(context->studioReview->CreateBar(Panel),0,wxEXPAND,0);
 	MainSizer->Add(context->subsGrid,1,wxEXPAND,0);
 	Panel->SetSizer(MainSizer);
 
@@ -257,7 +259,7 @@ void FrameMain::UpdateTitle() {
 	newTitle << " - Aegisub " << GetAegisubLongVersionString();
 #else
 	if (newTitle.empty()) newTitle = wxString::FromUTF8("未命名");
-	newTitle << wxString::FromUTF8(" · Aegisub Mochi");
+	newTitle << wxString::FromUTF8(" · Aegisub Mochi Beta 3");
 #endif
 
 #if defined(__WXMAC__)

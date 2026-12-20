@@ -9,7 +9,7 @@ import tempfile
 
 
 def finish(build, notices=None):
-    name = "Aegisub Mochi"
+    name = "Aegisub Mochi Beta 3"
     src = build / "Aegisub.app"
     out = build / (name + ".app")
     if out.exists() or out.is_symlink():
@@ -23,16 +23,16 @@ def finish(build, notices=None):
         contents = temp / "Contents"
         exe = contents / "MacOS/aegisub"
         data = exe.read_bytes()
-        for key in (b"studio/shortcuts", b"studio/review/list", b"Aegisub Mochi", b"audio/studio/link", b"time/qc/list"):
+        for key in (b"studio/shortcuts", b"studio/review/flow", b"Aegisub Mochi Beta 3", b"audio/studio/link", b"time/qc/list"):
             if key not in data:
                 raise RuntimeError(f"Missing Mochi feature: {key!r}")
-        exe.rename(exe.with_name("Aegisub-Mochi"))
+        exe.rename(exe.with_name("Aegisub-Mochi-Beta3"))
         info.update(CFBundleName=name, CFBundleDisplayName=name,
-                    CFBundleIdentifier="io.github.leinamida.AegisubMochi",
-                    CFBundleExecutable="Aegisub-Mochi", CFBundleVersion="2",
+                    CFBundleIdentifier="io.github.leinamida.AegisubMochi.Beta3",
+                    CFBundleExecutable="Aegisub-Mochi-Beta3", CFBundleVersion="3",
                     CFBundleShortVersionString="1.0.0",
-                    CFBundleLongVersionString="Aegisub Mochi 1.0.0 Beta 2",
-                    CFBundleGetInfoString="Aegisub Mochi · 麻薯字幕 1.0 Beta 2 · based on Aegisub 3.5.1")
+                    CFBundleLongVersionString="Aegisub Mochi 1.0.0 Beta 3",
+                    CFBundleGetInfoString="Aegisub Mochi · 麻薯字幕 1.0 Beta 3 · based on Aegisub 3.5.1")
         info.pop("CFBundleSignature", None)
         for doc in info.get("CFBundleDocumentTypes", []):
             doc["LSHandlerRank"] = "None"

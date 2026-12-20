@@ -130,8 +130,8 @@ static wxString exception_message = "Oops, Aegisub has crashed!\n\nAn attempt ha
 bool AegisubApp::OnInit() {
 	// App name (yeah, this is a little weird to get rid of an odd warning)
 #if defined(__WXMAC__)
-	SetAppName("Aegisub Mochi");
-	SetAppDisplayName("Aegisub Mochi");
+	SetAppName("Aegisub Mochi Beta 3");
+	SetAppDisplayName("Aegisub Mochi Beta 3");
 #elif defined(__WXMSW__)
 	SetAppName("Aegisub");
 #else

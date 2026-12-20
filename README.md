@@ -1,21 +1,24 @@
 # Aegisub Mochi · 麻薯字幕 🍡
 
+**Beta 3 源码预览** · 新增快捷键小抄、校对记录恢复、连续返校、闪帧修复、频谱标签避让和新建字幕匹配视频。[试用说明](studio/README.md) · [从源码编译](studio/macos/README.md)。下方的安装包和安装教程对应 Beta 1。
+
 为连续打轴、中文改稿和返校做的 macOS 字幕编辑器。基于 [TypesettingTools/Aegisub 3.5.1](https://github.com/TypesettingTools/Aegisub/tree/v3.5.1) 独立开发，改进直接集成在编辑器里。打开菜单栏的 **校对** 就能开始。
 
 **[下载 1.0 Beta 1 · Intel Mac 版 DMG](https://github.com/leinamida/Aegisub-Mochi/releases/download/mochi-1.0.0-beta.1/Aegisub-Mochi-1.0.0-beta.1-macOS-x86_64.dmg)**　[发布说明与 SHA-256](https://github.com/leinamida/Aegisub-Mochi/releases/tag/mochi-1.0.0-beta.1)　[中文安装教程](studio/安装与快捷键.txt)　[使用手册](studio/README.md)
 
 > 需要 macOS 13 或更高版本。此包为 Intel x86_64 构建，在 Apple 芯片上未实测。使用本地临时签名，未经 Apple 公证。请先核对下载来源和发布页上的 SHA-256。
 
-## 第一次打开
+## 第一次打开 Beta 1 安装包
 
 1. 双击 DMG，把 **Aegisub Mochi** 拖进 **Applications**。把“练习字幕.ass”复制到桌面，推出磁盘映像。
 2. 从“应用程序”启动。如果 macOS 提示无法验证开发者，确认来源和校验值后，按 [Apple 的说明](https://support.apple.com/zh-cn/102445) 从“系统设置 → 隐私与安全性”允许这一次打开。遇到损坏或恶意软件警告请停止。
 3. 按 `⌘O` 打开练习字幕，允许载入关联文件。练习自带虚拟视频和静音音轨。按 `⌘⇧G` 找到一帧空白和一帧重叠，再按[练习步骤](studio/README.md)试改其中一处。
 
-## 一轮校对怎么做
+## Beta 3 校对流程
 
 | 场景 | 快捷键 | 操作 |
 | --- | --- | --- |
+| 快捷键小抄 | `⌘⌥/` | 打开小抄，再按一次收起 |
 | 两句接缝 | `⌘⌥L` · `⌘⌥1 / 2` | 开关联动拖动，或把两句切点提前、推后一帧 |
 | 听入点和出点 | `⌘⌥B / E` | 连续听切点两侧各 350 毫秒 |
 | 校对断句 | `⌘⌥J / U` | 把句尾挪到下句，或把句首挪到上句，保留原时间 |
@@ -23,12 +26,12 @@
 | 返校 | `⌘⌥R / N / P` | 看修改记录、跳下一处、只回放改过的地方 |
 | 查闪帧 | `⌘⇧G` · `⌘⌥G` | 看清单，或跳到下一处疑点并试听 |
 
-改完后，先看完本轮记录再关闭字幕。标记与核对状态不会写入 ASS。麻薯使用独立的 `~/Library/Application Support/Aegisub Mochi/`，不自动迁移旧配置。建议用字幕副本试用。
+Beta 3 可用 `⌘⌥7 / 8 / 9` 开关连续返校、核对并继续、重听。保存字幕后可跨次恢复本机进度，标记与核对状态不会写入 ASS。Beta 3 使用独立的 `~/Library/Application Support/Aegisub Mochi Beta 3/`。请用字幕副本试用。
 
 ## 开发与许可
 
-- [macOS 编译与重新链接](studio/macos/README.md) · [回归测试](studio/tests/run.py) · [相对上游的改动](https://github.com/leinamida/Aegisub-Mochi/compare/088ca6caa878209e279871f8897273f49342372b...mochi)
-- 当前开发分支为 `mochi`，`master` 保留上游代码。此分支需要配套的 wxWidgets 3.4.0 Cocoa 补丁，构建时请先阅读上面的 macOS 说明。
+- [macOS 编译与重新链接](studio/macos/README.md) · [回归测试](studio/tests/run.py) · [相对上游的改动](https://github.com/leinamida/Aegisub-Mochi/compare/088ca6caa878209e279871f8897273f49342372b...feature/mochi-beta3)
+- Beta 3 源码位于 `feature/mochi-beta3`，默认分支为 `mochi`，`master` 保留上游代码。此分支需要配套的 wxWidgets 3.4.0 Cocoa 补丁，构建时请先阅读上面的 macOS 说明。
 - [Aegisub 许可](LICENCE) · [wxWidgets 许可](studio/patches/wxWidgets-LICENCE.txt) · [依赖来源及许可收集脚本](studio/macos/collect_licenses.py)。发布包中的完整说明位于应用内的 `Contents/Resources/Licenses/`。
 
 ---

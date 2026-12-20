@@ -85,8 +85,8 @@ void Path::FillPlatformSpecificPaths() {
 
 #else
 	agi::fs::path app_support = agi::util::GetApplicationSupportDirectory();
-	SetToken("?user", app_support/"Aegisub Mochi");
-	SetToken("?local", app_support/"Aegisub Mochi");
+	SetToken("?user", app_support/"Aegisub Mochi Beta 3");
+	SetToken("?local", app_support/"Aegisub Mochi Beta 3");
 	SetToken("?data", agi::util::GetBundleSharedSupportDirectory());
 	SetToken("?dictionary", Decode("?data/dictionaries"));
 #endif

@@ -36,6 +36,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include <wx/gdicmn.h>
 #include <wx/string.h>
@@ -171,10 +172,19 @@ class AudioDisplay: public wxWindow {
 	/// @param dir -1 for left, 1 for right
 	void PaintFoot(wxDC &dc, int marker_x, int dir);
 
-	/// Paint the labels in a time range
-	/// @param dc DC to paint to
-	/// @param updtime Time range to repaint
-	void PaintLabels(wxDC &dc, TimeRange updtime);
+	// Store screen coordinates and copies of text, never AssDialogue pointers.
+	// The same layout is used by partial repaints and mouse hit testing.
+	struct DialogueLabel {
+		wxRect bounds;
+		wxString preview, full;
+		bool active;
+	};
+	std::vector<DialogueLabel> dialogue_labels;
+	bool labels_dirty = true;
+	void InvalidateLabels();
+	void LayoutDialogueLabels(wxDC &dc, TimeRange visible);
+	void UpdateLabelTip(wxPoint pos);
+	void PaintLabels(wxDC &dc);
 
 	/// Paint the track cursor
 	/// @param dc DC to paint to

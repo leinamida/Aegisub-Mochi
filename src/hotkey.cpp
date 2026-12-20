@@ -136,6 +136,19 @@ void init() {
 		migrations.emplace_back(command);
 	}
 
+	for (auto const& [name, key] : {std::pair{"studio/review/flow", "Ctrl-Alt-7"},
+	                               std::pair{"studio/review/confirm", "Ctrl-Alt-8"},
+	                               std::pair{"studio/review/replay", "Ctrl-Alt-9"}}) {
+		if (boost::find(migrations, name) != end(migrations)) continue;
+		auto updated = inst->GetHotkeyMap();
+		if (!updated.count(name) && std::none_of(updated.begin(), updated.end(),
+		    [&](auto const& item) { return item.second.Str() == key; })) {
+			updated.emplace(name, agi::hotkey::Combo("Default", name, key));
+			inst->SetHotkeyMap(std::move(updated));
+		}
+		migrations.emplace_back(name);
+	}
+
 	if (boost::find(migrations, "app/minimize") == end(migrations)) {
 		migrate_hotkeys(added_hotkeys_minimize);
 		migrations.emplace_back("app/minimize");
@@ -262,7 +275,8 @@ static bool check(std::string_view context, agi::Context *c, int key_code, int m
 
 	auto command = inst->Scan(context, combo, OPT_GET("Audio/Medusa Timing Hotkeys")->GetBool());
 	if (!command.empty()) {
-		if (repeat && command == "studio/shortcuts") return true;
+		if (repeat && (command == "studio/shortcuts" || command == "studio/review/flow" ||
+		               command == "studio/review/confirm")) return true;
 		cmd::call(command, c);
 		return true;
 	}

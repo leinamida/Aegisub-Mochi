@@ -51,7 +51,6 @@
 
 #include <libaegisub/ass/time.h>
 #include <libaegisub/audio/provider.h>
-#include <libaegisub/character_count.h>
 #include <libaegisub/vfr.h>
 
 #include <boost/range/algorithm.hpp>
@@ -579,16 +578,17 @@ void AudioTimingControllerDialogue::GetLabels(TimeRange const& range, std::vecto
 	if (!show_labels->GetBool() || !current || current->Comment) return;
 	auto append = [&](AssDialogue const& line, TimeRange times, bool active) {
 		if (times.length() <= 0 || !range.overlaps(times)) return;
-		if (std::any_of(out.begin(), out.end(), [&](auto const& v) { return times.overlaps(v.range); })) return;
-		auto raw = line.GetStrippedText();
-		auto limit = agi::IndexOfCharacter(raw, 36);
-		auto text = wxString::FromUTF8(raw.data(), limit);
+		// Keep the complete text for hover. The display knows the current
+		// font and zoom, and can put overlapping lines on separate lanes.
+		auto text = wxString::FromUTF8(line.GetStrippedText());
 		text.Replace("\\N", " ");
 		text.Replace("\\n", " ");
 		text.Replace("\\h", " ");
-		if (limit < raw.size()) text += wxString::FromUTF8("…");
+		text.Replace("\t", " ");
+		text.Replace("\r", " ");
+		text.Replace("\n", " ");
 		auto prefix = active ? wxString::FromUTF8("▶ ") : wxString();
-		out.push_back({prefix + wxString::Format("#%d  ", line.Row + 1) + text, times});
+		out.push_back({prefix + wxString::Format("#%d  ", line.Row + 1) + text, times, active});
 	};
 	append(*current, active_line, true);
 	for (auto const& line : context->ass->Events) {
@@ -868,6 +868,7 @@ void AudioTimingControllerDialogue::FinishDrag() {
 
 void AudioTimingControllerDialogue::UpdateSelection()
 {
+	AnnounceLabelChanged();
 	AnnounceUpdatedPrimaryRange();
 	AnnounceUpdatedStyleRanges();
 }
@@ -1032,6 +1033,7 @@ void AudioTimingControllerDialogue::RegenerateMarkers()
 		line.GetMarkers(&markers);
 	boost::sort(markers, marker_ptr_cmp());
 
+	AnnounceLabelChanged();
 	AnnounceMarkerMoved();
 }
 

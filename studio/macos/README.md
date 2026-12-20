@@ -4,16 +4,16 @@ The preview was developed on an Intel Mac with an x86_64 deployment target of ma
 
 ## Branch note
 
-The native shortcut guide is in the local Beta 2 source. To build this working tree, skip the clone and cd lines below and run the remaining commands from its root. The Beta 1 tag and download refer to the earlier published build. Both builds use the same dependencies.
+The `feature/mochi-beta3` branch builds the Beta 3 preview with an independent app ID and profile. If you already have this checkout, skip the clone and cd commands. The Beta 1 tag and download refer to the earlier published build. Both builds use the same dependencies.
 
 ## Prepare
 
 Use a Git clone so that upstream's version script can generate both `git_version.h` and the bundle substitution file. Install Xcode or its command line tools with an SDK, Python 3, Meson, CMake, Ninja, NASM and pkg-config. For translated interface resources also put GNU gettext's `msgfmt` on PATH before configuration.
 
 ```sh
-git clone --branch mochi-1.0.0-beta.1 https://github.com/leinamida/Aegisub-Mochi.git
+git clone --branch feature/mochi-beta3 https://github.com/leinamida/Aegisub-Mochi.git
 cd Aegisub-Mochi
-# Optional offline cache from this release, before running configure.sh
+# Optional dependency cache from the Beta 1 release
 # tar -xf /path/to/Mochi-1.0.0-beta.1-dependency-sources.tar
 bash studio/macos/configure.sh
 meson compile -C build-studio -j 4 aegisub
@@ -43,7 +43,7 @@ The runner uses the compiler flags, libraries and selected objects from the spec
 | --- | ---: | --- |
 | Navigation | 18 | Skipping comments, focus, selection and audio ranges |
 | Split | 66 | Unicode boundaries, static formatting and frame timing |
-| Timing | 28 | Single-frame gaps and overlaps, rejecting a post-processing result that would erase a six-frame caption |
+| Timing | 53 | Single-frame gaps, overlaps, three repair modes, VFR, stale and unsafe edits |
 | Text | 77 | Moving a word in both directions and replacing visible numbers without editing font tags |
 
 The navigation and timing fixtures extract the relevant function bodies from the checkout and substitute window or project controls. Check the extraction points if you refactor those functions. These tests do not drive a live window or evaluate audio quality.
@@ -57,7 +57,7 @@ python3 studio/macos/collect_licenses.py --out build-studio/Licenses
 python3 studio/macos/finish_bundle.py --notices build-studio/Licenses
 ```
 
-The upstream bundle step may download the English dictionaries. [finish_bundle.py](finish_bundle.py) copies the intermediate bundle to `build-studio/Aegisub Mochi.app`, sets the Mochi identifier and document handler rank, and verifies an ad-hoc signature. It refuses to overwrite an existing Mochi app. Use the Mochi copy for testing. No notarization or automatic installation is performed.
+The upstream bundle step may download the English dictionaries. [finish_bundle.py](finish_bundle.py) copies the intermediate bundle to `build-studio/Aegisub Mochi Beta 3.app`, sets the preview identifier and document handler rank, and verifies an ad-hoc signature. It refuses to overwrite an existing preview. No notarization or automatic installation is performed.
 
 This recipe builds resources from the checkout. The 1.0 Beta 1 DMG reuses prebuilt localization, icons and bundled automation resources, omits the English dictionaries and uses an explicit version string. Its executable was stripped of debug symbols and build rpaths. The [path cleanup tool](redact_build_paths.py) was used before signing to replace known build paths embedded by this specific x86_64 static dependency build. It is unnecessary for normal developer builds. Resource sets and version strings can therefore differ. No existing Aegisub installation, user profile or personal media is required.
 
