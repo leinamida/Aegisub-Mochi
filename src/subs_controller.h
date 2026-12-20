@@ -63,7 +63,7 @@ class SubsController : private agi::signal::ConnectionScope {
 	/// A new file has been opened (filename)
 	agi::signal::Signal<agi::fs::path> FileOpen;
 	/// The file has been saved
-	agi::signal::Signal<> FileSave;
+	agi::signal::Signal<const char *> FileSave;
 
 	/// The filename of the currently open file, if any
 	agi::fs::path filename;

@@ -52,6 +52,7 @@
 #include "../utils.h"
 #include "../video_controller.h"
 
+#include <libaegisub/fs.h>
 #include <algorithm>
 #include <map>
 #include <set>
@@ -69,12 +70,13 @@ using cmd::Command;
 
 namespace qc = studio::qc;
 
-// Ignore a decision only for the same pair with exactly the reviewed timings.
-// Grid row numbers and pointers can both change after an undo.
+// A decision belongs to the two edges at this seam. Repairing the opposite
+// end of either line should not reopen it. For single-line issues ms stores
+// duration, so both endpoints still participate in the key.
 auto issue_key(qc::Issue const& issue) {
 	auto const& a = issue.previous;
 	auto const& b = issue.target;
-	return std::make_tuple(issue.kind, a.id, a.start, a.end, b.id, b.start, b.end, issue.frame);
+	return std::make_tuple(issue.kind, a.id, a.layer, a.end, b.id, b.layer, b.start, issue.ms, issue.frame);
 }
 
 struct QcSession {
@@ -97,8 +99,8 @@ QcSession& qc_session(agi::Context *c) {
 	return it->second;
 }
 
-wxString describe_issue(qc::Issue const& issue, bool timed) {
-	wxString label = to_wx(agi::Time(issue.time).GetAssFormatted()) + to_wx("    第 ");
+wxString describe_issue(qc::Issue const& issue, bool timed, bool milliseconds) {
+	wxString label = to_wx(agi::Time(issue.time).GetAssFormatted(milliseconds)) + to_wx("    第 ");
 	if (issue.previous.index >= 0) label << issue.previous.index + 1 << to_wx(" → ");
 	label << issue.target.index + 1 << to_wx(" 行    ");
 	switch (issue.kind) {
@@ -127,20 +129,27 @@ bool qc_ready(agi::Context *c) {
 	return true;
 }
 
-qc::Row qc_row(AssDialogue const& l) {
-	return {l.Id, l.Row, l.Start, l.End, l.Layer};
+bool srt_timing(agi::Context *c) {
+	return agi::fs::HasExtension(c->subsController->Filename(), "srt");
+}
+
+qc::Row qc_row(AssDialogue const& l, bool milliseconds) {
+	auto value = [milliseconds](agi::Time t) { return milliseconds ? t.GetMilliseconds() : int(t); };
+	return {l.Id, l.Row, value(l.Start), value(l.End), l.Layer};
 }
 
 std::vector<qc::Row> style_rows(agi::Context *c, std::string const& style) {
 	std::vector<qc::Row> rows;
+	bool milliseconds = srt_timing(c);
 	for (auto const& line : c->ass->Events)
-		if (!line.Comment && line.Style.get() == style) rows.push_back(qc_row(line));
+		if (!line.Comment && line.Style.get() == style) rows.push_back(qc_row(line, milliseconds));
 	return rows;
 }
 
 AssDialogue *resolve(agi::Context *c, qc::Row const& row, std::string const& style) {
+	bool milliseconds = srt_timing(c);
 	for (auto& line : c->ass->Events)
-		if (!line.Comment && line.Style.get() == style && qc_row(line) == row) return &line;
+		if (!line.Comment && line.Style.get() == style && qc_row(line, milliseconds) == row) return &line;
 	return nullptr;
 }
 
@@ -160,6 +169,7 @@ int choose_issue(agi::Context *c, std::vector<qc::Issue>& issues, int first,
                  QcSession& session, std::string const& style, int frame_count) {
 	auto const& fps = c->project->Timecodes();
 	bool timed = fps.IsLoaded();
+	bool milliseconds = srt_timing(c);
 	auto rows = style_rows(c, style);
 	std::vector<qc::Issue> history;
 	auto const description = to_wx("修复闪帧切点");
@@ -217,12 +227,12 @@ int choose_issue(agi::Context *c, std::vector<qc::Issue>& issues, int first,
 	auto valid = [&](int n) { return !stale && n >= 0 && n < int(issues.size()); };
 	auto ignored = [&](int i) { return session.ignored.contains(issue_key(issues[i])); };
 	auto label = [&](int i) {
-		return (ignored(i) ? to_wx("已忽略   ") : wxString{}) + describe_issue(issues[i], timed);
+		return (ignored(i) ? to_wx("已忽略   ") : wxString{}) + describe_issue(issues[i], timed, milliseconds);
 	};
 	auto plan = [&](int n) -> qc::Repair {
 		if (ignored(n)) return {0, "已忽略此处，恢复检查后可修复。"};
 		if (c->karaoke && c->karaoke->IsEnabled()) return {0, "请先退出卡拉 OK 模式再修复。"};
-		return qc::plan(issues[n], static_cast<qc::Align>(method->GetSelection()), rows, fps, frame_count);
+		return qc::plan(issues[n], static_cast<qc::Align>(method->GetSelection()), rows, fps, frame_count, milliseconds);
 	};
 	auto can_undo = [&] {
 		return !stale && !history.empty() && c->subsController->GetUndoDescription() == description;
@@ -246,7 +256,7 @@ int choose_issue(agi::Context *c, std::vector<qc::Issue>& issues, int first,
 		method->Enable(valid(n) && timed && !ignored(n) && issues[n].previous.index >= 0);
 		if (!change) preview->SetLabel(to_wx(change.reason));
 		else {
-			auto stamp = [](int t) { return to_wx(agi::Time(t).GetAssFormatted()); };
+			auto stamp = [milliseconds](int t) { return to_wx(agi::Time(t).GetAssFormatted(milliseconds)); };
 			preview->SetLabel(to_wx("前句尾 ") + stamp(issues[n].previous.end) +
 			                  to_wx("   后句首 ") + stamp(issues[n].target.start) +
 			                  to_wx("    →    共同切点 ") + stamp(change.cut));
@@ -279,7 +289,7 @@ int choose_issue(agi::Context *c, std::vector<qc::Issue>& issues, int first,
 	repair->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
 		int n = box->GetSelection();
 		if (!valid(n) || !qc_ready(c)) return;
-		if (style_rows(c, style) != rows) { invalidate(); return; }
+		if (srt_timing(c) != milliseconds || style_rows(c, style) != rows) { invalidate(); return; }
 		auto change = plan(n);
 		if (!change) { update(); return; }
 		auto issue = issues[n];
@@ -355,7 +365,8 @@ struct time_qc final : public Command {
 		bool timed = fps.IsLoaded();
 		auto *video = c->project->VideoProvider();
 		int frame_count = video ? video->GetFrameCount() : 0;
-		auto anchor = qc_row(*current);
+		bool milliseconds = srt_timing(c);
+		auto anchor = qc_row(*current, milliseconds);
 		auto style = current->Style.get();
 		auto issues = qc::scan(style_rows(c, style), fps, frame_count);
 		if (issues.empty()) {
@@ -391,7 +402,7 @@ struct time_qc final : public Command {
 		if (keep_focus && !editor->HasFocus()) editor->SetFocus();
 		if (!list && c->project->AudioProvider()) studio::audio::PlayBoundary(c, issue.time);
 		wxString status = timed ? wxString{} : to_wx("无时间码，仅按毫秒提示    ");
-		status += describe_issue(issue, timed);
+		status += describe_issue(issue, timed, milliseconds);
 		c->frame->StatusTimeout(status, 5000);
 	}
 };

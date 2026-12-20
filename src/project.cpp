@@ -303,6 +303,10 @@ void Project::LoadUnloadFiles(ProjectProperties properties) {
 		}
 	}
 
+	// The user accepted the new set of linked files. Drop old overrides even
+	// when the next script has none, or its replacement fails to load.
+	if (CanCloseTimecodes() && timecodes != timecodes_file) CloseTimecodes();
+	if (CanCloseKeyframes() && keyframes != keyframes_file) CloseKeyframes();
 	if (!timecodes.empty()) LoadTimecodes(timecodes);
 	if (!keyframes.empty()) LoadKeyframes(keyframes);
 
@@ -385,11 +389,16 @@ bool Project::DoLoadVideo(agi::fs::path const& path) {
 	UpdateVideoProperties(context, video_provider.get());
 	video_provider->LoadSubtitles(context->ass.get());
 
-	timecodes = video_provider->GetFPS();
-	keyframes = video_provider->GetKeyFrames();
-
-	timecodes_file.clear();
-	keyframes_file.clear();
+	// Reloading this provider (e.g. a preference change) must not discard
+	// user-supplied timing files. A different video gets its own defaults.
+	if (path != video_file || !CanCloseTimecodes()) {
+		timecodes = video_provider->GetFPS();
+		timecodes_file.clear();
+	}
+	if (path != video_file || !CanCloseKeyframes()) {
+		keyframes = video_provider->GetKeyFrames();
+		keyframes_file.clear();
+	}
 	SetPath(video_file, "?video", "Video", path);
 
 	std::string warning = video_provider->GetWarning();
@@ -420,13 +429,21 @@ void Project::LoadVideo(agi::fs::path path) {
 }
 
 void Project::CloseVideo() {
+	bool clear_times = video_provider && !CanCloseTimecodes();
+	bool clear_keys = video_provider && !CanCloseKeyframes();
 	AnnounceVideoProviderModified(nullptr);
 	video_provider.reset();
+	// Explicit sidecars remain available for audio-only timing. Both sources
+	// must be consistent when the first marker or frame-mode listener runs.
+	if (clear_times) timecodes = agi::vfr::Framerate{};
+	if (clear_keys) keyframes.clear();
 	SetPath(video_file, "?video", "", "");
 	video_has_subtitles = false;
 	context->ass->Properties.ar_mode = 0;
 	context->ass->Properties.ar_value = 0.0;
 	context->ass->Properties.video_position = 0;
+	if (clear_keys) AnnounceKeyframesModified(keyframes);
+	if (clear_times) AnnounceTimecodesModified(timecodes);
 }
 
 void Project::DoLoadTimecodes(agi::fs::path const& path) {
@@ -570,6 +587,10 @@ void Project::LoadList(std::vector<agi::fs::path> const& files) {
 	else if (OPT_GET("Video/Open Audio")->GetBool() && audio_file != video_file)
 		DoLoadAudio(video_file, true);
 
-	if (!subs.empty())
+	if (!subs.empty()) {
+		// Sidecars opened explicitly alongside the script take precedence.
+		if (!timecodes.empty()) properties.timecodes_file = timecodes.generic_string();
+		if (!keyframes.empty()) properties.keyframes_file = keyframes.generic_string();
 		LoadUnloadFiles(properties);
+	}
 }

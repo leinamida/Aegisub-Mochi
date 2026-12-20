@@ -84,6 +84,38 @@
     check(labels.empty(), "label visibility independent of snap filter");
     cmd::call("audio/studio/labels", c);
     OPT_SET("Audio/Auto/Commit")->SetBool(false);
+    {
+        sel->SetSelectionAndActive({row(0), row(3)}, row(0));
+        auto move = tc->OnLeftClick(1500, false, true, 58, 0);
+        tc->OnMarkerDrag(move, 2507, 0);
+        studio::audio::FinishDrag(tc);
+        labels.clear();
+        tc->GetLabels({0, 5400}, labels);
+        check(snapshot() == pair && studio::audio::HasPending(tc) &&
+              labels.size() == 2 && labels[0].active && labels[0].range.begin() == 2007 &&
+              !labels[1].active && labels[1].text.Contains("#4") &&
+              labels[1].range.begin() == 3037 && labels[1].range.end() == 5207,
+              "manual Option-drag moves both labels before changing ASS times");
+        labels.clear();
+        tc->GetLabels({4300, 4900}, labels);
+        check(labels.size() == 1 && labels.front().text.Contains("#4"),
+              "pending neighbour is visible outside its old time span");
+        int refreshes = 0;
+        agi::signal::Connection refreshed(tc->AddLabelChangedListener([&]{ ++refreshes; }));
+        cmd::call("audio/commit/stay", c);
+        labels.clear();
+        tc->GetLabels({0, 5400}, labels);
+        check(refreshes && sel->GetActiveLine() == row(0) && !studio::audio::HasPending(tc) &&
+              row(0)->Start == 2010 && row(3)->Start == 3040 && labels.size() == 2 &&
+              labels[1].range.begin() == 3040 && labels[1].range.end() == 5210,
+              "commit in place refreshes the neighbour label at the rounded ASS time");
+        cmd::call("edit/undo", c);
+        activate(0);
+        labels.clear();
+        tc->GetLabels({0, 4900}, labels);
+        check(snapshot() == pair && labels.size() == 2 && labels[1].range.begin() == 2030,
+              "one undo restores both times and the neighbour label");
+    }
     tc->OnRightClick(2008, false, 58, 58);
     check(tc->GetActiveLineRange().end() == 2030 && studio::audio::HasPending(tc),
           "style snap rejects nearer sign and comment without committing manual time");

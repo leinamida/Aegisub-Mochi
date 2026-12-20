@@ -72,6 +72,8 @@ python3 studio/tests/macos/check.py --build build-studio --regress --assets buil
 
 Launch the printed test executable once with no arguments. It opens a real window, uses a disposable profile and checks the shortcut guide, editing, timing, flash repairs, playback and review recovery. Inspect the printed `integration.log` path for the final `RESULT OK` line. Omit `--regress` for just the shortcut guide and migration checks. Keep test bundles separate from release artifacts.
 
+For the optional video matching suite, add `--video-sample /path/to/test.mp4` to the runnable `--regress` build. Use a trusted synthetic 960 × 540 MP4 tagged TV.601. The fixture copies the file into its disposable profile, exercises cancel, per-field preferences, automatic matching, undo/redo and existing documents, and logs `NATIVE VIDEO MATCH PASS`. No test media is bundled in the application.
+
 ## Manual smoke test
 
 At 25 fps, use three lines of the same style at 0–1.00 s, 1.04–2.04 s and 2.00–3.00 s. Check for one blank frame followed by a one-frame overlap. On the first row, press Command–Option–2. The first boundary should become shared. The other overlap should remain. Open the review list to check both changed rows, then undo once. During playback, add a mark and check that the current selection stays unchanged.

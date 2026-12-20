@@ -214,7 +214,7 @@ void SubsController::Save(agi::fs::path const& filename, const char *encoding) {
 
 		context->ass->CleanExtradata();
 		writer->WriteFile(context->ass.get(), filename, 0, encoding);
-		FileSave();
+		FileSave(encoding);
 	}
 	catch (...) {
 		autosaved_commit_id = old_autosaved_commit_id;

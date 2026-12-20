@@ -12,11 +12,11 @@ struct Span {
 	int count() const { return std::max(0, last - first + 1); }
 };
 
-// Take int so agi::Time has already rounded the values as written to ASS.
-// An unloaded timebase has no frame interpretation, even if the user has
-// previously had a video open.
+// Work in the precision written by the source format. At sub-1 fps the
+// extrapolation of -1 ms can round to frame zero, shifting START(0) to 1.
 inline Span display(int start, int end, agi::vfr::Framerate const& fps, int frame_count) {
-	int first = std::max(0, fps.FrameAtTime(start, agi::vfr::START));
+	if (!fps.IsLoaded() || end <= start) return {0, -1};
+	int first = start <= 0 ? 0 : fps.FrameAtTime(start, agi::vfr::START);
 	int last = fps.FrameAtTime(end, agi::vfr::END);
 	if (frame_count > 0) last = std::min(last, frame_count - 1);
 	return {first, last};
@@ -97,7 +97,7 @@ struct Repair {
 // The change is confined to the two inner edges. A sparse VFR timeline may
 // have a surprisingly long one-frame gap, so always preview the actual cut.
 inline Repair plan(Issue const& issue, Align align, std::vector<Row> const& rows,
-                   agi::vfr::Framerate const& fps, int frame_count) {
+                   agi::vfr::Framerate const& fps, int frame_count, bool milliseconds = false) {
 	if (!fps.IsLoaded())
 		return {0, "请先载入视频或时间码，再按帧修复。"};
 	if (issue.kind != Kind::Gap && issue.kind != Kind::Overlap)
@@ -128,7 +128,8 @@ inline Repair plan(Issue const& issue, Align align, std::vector<Row> const& rows
 		return {0, "此处不再是单帧疑点，请重新检查。"};
 
 	int cut = align == Align::PreviousEnd ? b.start : align == Align::NextStart ? a.end :
-	          int(agi::Time(lo + (hi - lo) / 2));
+	          lo + (hi - lo) / 2;
+	if (!milliseconds) cut = agi::Time(cut);
 	if (validate(a.start, cut, fps, frame_count) != Kind::Valid ||
 	    validate(cut, b.end, fps, frame_count) != Kind::Valid)
 		return {0, "此方案会使一句字幕无法显示，请换一种修复方式。"};

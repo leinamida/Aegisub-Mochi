@@ -88,5 +88,178 @@ void beta_checks(agi::Context *c) {
     p->CloseSubtitles(); load(b);
     check(r.Collect().empty(),"new round persists its reset state");
     p->CloseSubtitles();
+    // Whitespace normalized by the ASS reader must not orphan a whole queue.
+    auto spaces=dir/"带空格.ass";
+    auto reopen=[&](auto const& file) { p->CloseSubtitles(); load(file); };
+    auto &line=events.front();
+    line.Text="原文"; line.Start=500; line.End=1800;
+    c->ass->Commit("seed",AssFile::COMMIT_DIAG_FULL);
+    r.Reset();
+    s.Save(spaces);
+    r.Mark(1);
+    line.Text="新译文 ";
+    line.Actor="店员 ";
+    c->ass->Commit("trim",AssFile::COMMIT_DIAG_FULL);
+    s.Save(spaces);
+    reopen(spaces);
+    all=r.Collect();
+    check(all.size()==2 && all[0].serial && all[1].before->text=="原文" &&
+          all[1].after->text=="新译文" && all[1].after->actor=="店员",
+          "trailing spaces in ASS text and actor survive as normalized revisions");
+    r.Reset();
+    events.front().Margin={8,15,100};
+    c->ass->Commit("margins",AssFile::COMMIT_DIAG_META);
+    all=r.Collect();
+    check(all.size()==1 && all[0].label=="边距" && all[0].before->margin[2]==0 &&
+          all[0].after->margin[2]==100,"margin-only revision is visible");
+    s.Save(spaces);
+    reopen(spaces);
+    check(r.Collect().size()==1 && r.Collect()[0].after->margin==std::array<int,3>{8,15,100},
+          "left right and vertical margins round trip");
+    r.Done(r.Collect()[0]);
+    events.front().Margin[0]=7;
+    c->ass->Commit("left",AssFile::COMMIT_DIAG_META);
+    check(r.Collect().size()==1,"new margin reopens an approved change");
+    r.Mark(1);
+    s.Save(spaces);
+    auto summary=dynamic_cast<wxStaticText*>(wxWindow::FindWindowByName("mochi-review-summary",c->frame));
+    auto text=[&] { return summary?summary->GetLabel():wxString(); };
+    r.ToggleFlow();
+    check(summary && text().Contains(wxString::FromUTF8("全部待查 2")),"flow bar starts at two items");
+    r.Mark(2);
+    check(text().Contains(wxString::FromUTF8("全部待查 3")),"adding a mark refreshes the active queue");
+    c->subsController->Undo();
+    check(text().Contains(wxString::FromUTF8("全部待查 2")),"undo updates the queue without changing focus");
+    c->subsController->Redo();
+    check(text().Contains(wxString::FromUTF8("全部待查 3")),"redo restores the pending count");
+    struct ChooseMarks final : wxModalDialogHook {
+        int Enter(wxDialog* d) override {
+            for (auto *child:d->GetChildren()) if (auto *f=dynamic_cast<wxChoice*>(child)) {
+                f->SetSelection(1);
+                wxCommandEvent e(wxEVT_CHOICE,f->GetId());
+                e.SetEventObject(f);
+                e.SetInt(1);
+                f->GetEventHandler()->ProcessEvent(e);
+                return wxID_FORWARD;
+            }
+            return wxID_CANCEL;
+        }
+    } selectMarks;
+    selectMarks.Register();
+    r.List();
+    selectMarks.Unregister();
+    check(r.InFlow() && text().Contains(wxString::FromUTF8("手动标记 2")),"only marks in filtered queue");
+    r.Skip();
+    r.ToggleFlow();
+    r.ToggleFlow();
+    check(text().Contains(wxString::FromUTF8("手动标记 2")) && text().Contains(wxString::FromUTF8("没听清")),
+          "exit and resume preserves scope and cursor");
+    reopen(spaces);
+    auto *reviewEditor=c->textSelectionController->GetControl();
+    auto savedText=events.front().Text.get();
+    c->subsGrid->SetFocus();
+    r.ToggleFlow();
+    check(!StudioEditorIsFirstResponder(reviewEditor->GetHandle()) && !s.IsModified() &&
+          events.front().Text.get()==savedText,"starting review from the grid does not move focus into the editor or insert text");
+    reviewEditor->SetFocus();
+    r.Replay();
+    check(StudioEditorIsFirstResponder(reviewEditor->GetHandle()) && !s.IsModified() &&
+          events.front().Text.get()==savedText,"replay from the editor keeps edit focus without inserting text");
+    check(text().Contains(wxString::FromUTF8("手动标记 2")) && text().Contains(wxString::FromUTF8("没听清")),
+          "reopen restores filter and second manual mark");
+    r.Confirm(); r.Confirm();
+    check(!r.InFlow() && r.Collect().size()==1,"ending a filtered round never approves hidden changes");
+    r.ToggleFlow();
+    check(r.InFlow() && text().Contains(wxString::FromUTF8("全部待查 1")),
+          "finishing the scope leaves the next round accessible");
+    r.Confirm();
+    r.Mark(1);
+    auto original=dir/"保留.ass";
+    std::filesystem::copy_file(spaces,original);
+    p->CloseSubtitles();
+    { std::ofstream out(spaces,std::ios::app); out<<"Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,换稿\n"; }
+    load(spaces);
+    check(events.size()==2 && r.Collect().empty(),"changed disk script starts isolated");
+    r.Mark(2);
+    reopen(spaces);
+    check(r.Collect().size()==1 && r.Collect()[0].label=="没听清","new mark after mismatch has its own journal");
+    p->CloseSubtitles();
+    std::filesystem::copy_file(original,spaces,std::filesystem::copy_options::overwrite_existing);
+    load(spaces);
+    check(r.Collect().size()==1 && r.Collect()[0].label=="时间轴","restoring the old script recovers protected progress");
+    p->CloseSubtitles();
+
+    auto seedSrt=[&](auto const& path, std::string time, std::string text) {
+        { std::ofstream out(path); out<<"1\n00:00:00,000 --> 00:00:02,000\n甲\n\n2\n"
+           <<time<<" --> 00:00:04,000\n"<<text<<"\n\n"; }
+        load(path);
+    };
+    auto overlap=dir/"交叠.srt";
+    seedSrt(overlap,"00:00:01,960","乙");
+    r.Mark(1);
+    events.back().Text="乙改";
+    c->ass->Commit("edit",AssFile::COMMIT_DIAG_TEXT);
+    s.Save(overlap);
+    check(events.size()==2 && r.Collect().size()==2,"saving overlapping SRT leaves live editor IDs intact");
+    reopen(overlap);
+    all=r.Collect();
+    check(events.size()==3 && all.size()==2 && all[0].serial && all[0].id==events.front().Id &&
+          all[1].before->text=="乙" && all[1].after->text=="乙改" && !all[1].timing,
+          "overlap split restores one mark and one real edit without false retiming");
+    r.Done(all[1]);
+    reopen(overlap);
+    check(r.Collect().size()==1 && r.Collect()[0].serial,"approval on split SRT survives reopening");
+    p->CloseSubtitles();
+    auto merged=dir/"合并.srt";
+    seedSrt(merged,"00:00:02,000","甲");
+    r.Mark(0);
+    auto *lastRow=&events.back();
+    c->selectionController->SetSelectionAndActive({lastRow},lastRow);
+    r.Mark(2);
+    s.Save(merged);
+    reopen(merged);
+    all=r.Collect();
+    check(events.size()==1 && all.size()==2 && all[0].serial && all[1].serial &&
+          all[0].id==events.front().Id && all[1].id==events.front().Id,
+          "merged equal SRT cues preserve both independent marks");
+    p->CloseSubtitles();
+    auto ms=dir/"毫秒.srt";
+    seedSrt(ms,"00:00:02,001","乙");
+    r.Mark(0);
+    p->CloseSubtitles();
+    seedSrt(ms,"00:00:02,004","乙");
+    check(r.Collect().empty(),"external three millisecond edit invalidates stale SRT bindings");
+    p->CloseSubtitles();
+    // An original Beta 3 journal used a digest of the untrimmed ASS
+    // event and did not encode margins, millisecond edges or scope.
+    auto legacy=dir/"legacy.ass";
+    auto fnv=[](std::string const& in) {
+        uint64_t n=14695981039346656037ULL;
+        for (unsigned char ch:in) n=(n^ch)*1099511628211ULL;
+        return std::to_string(n);
+    };
+    events.front().Text="legacy ";
+    events.front().Margin[2]=42;
+    c->ass->Commit("legacy",AssFile::COMMIT_DIAG_FULL);
+    s.Save(legacy);
+    auto raw=events.front().GetEntryData()+"\n";
+    p->CloseSubtitles();
+    auto key=std::filesystem::weakly_canonical(legacy).string();
+    auto record=dir/"review"/(fnv(key)+".review");
+    std::ostringstream body;
+    body<<std::quoted(key)<<" "<<fnv(raw)<<" 1\n72\n1\n"
+        <<"72 0 5000 0 \"old\" \"Default\" \"\" \"\"\n0\n1\n"
+        <<"72 0 1 \"时间轴\" 0\n72 1\n";
+    { std::ofstream out(record); out<<"MochiReview/1 "<<fnv(body.str())<<"\n"<<body.str(); }
+    load(legacy);
+    all=r.Collect();
+    check(all.size()==2 && all[0].serial && all[1].before && all[1].before->text=="old" &&
+          all[1].before->margin[2]==42 && all[1].after->text=="legacy",
+          "compatible Beta 3 v1 record with trailing space and nonzero margin");
+    r.Done(all[0]);
+    reopen(legacy);
+    check(r.Collect().size()==1 && r.Collect()[0].before->text=="old",
+          "continued v1 progress survives upgrade and reopen");
+    p->CloseSubtitles();
     log<<"BETA 3 REVIEW PASS"<<std::endl;
 }

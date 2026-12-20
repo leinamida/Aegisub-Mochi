@@ -1,6 +1,7 @@
 #pragma once
 
 #include <libaegisub/signal.h>
+#include <array>
 #include <deque>
 #include <map>
 #include <optional>
@@ -20,6 +21,7 @@ public:
     struct Line {
         int id, start, end, layer;
         std::string text, style, actor, effect;
+        std::array<int,3> margin{};
         bool operator==(Line const&) const = default;
     };
     struct Item {
@@ -48,7 +50,7 @@ public:
 private:
     static Line Read(AssDialogue const&);
     agi::Context *c;
-    agi::signal::Connection opened, saved;
+    agi::signal::Connection opened, saved, changed;
     std::map<int, Line> initial;
     std::map<int, std::optional<Line>> checked;
     Items marks;
@@ -56,13 +58,19 @@ private:
     std::optional<std::pair<int,int>> last;
     // Saved event order maps transient IDs to a particular disk revision.
     std::vector<int> diskIds;
-    std::string filename, signature, revision, notice;
-    void Snapshot();
+    std::string filename, signature, legacySignature, revision, notice;
+    // A save may normalize a field, or split and combine entire SRT cues.
+    // Only the persisted copy uses these maps. The live undo stack keeps its IDs.
+    std::map<int, std::pair<Line, Line>> normalized;
+    std::vector<Line> savedSrt, diskSrt;
+    bool protectPrevious = false;
+    void Snapshot(const char *saveEncoding = nullptr);
     void Restore();
+    bool ReadRecord(std::string const& data);
     void Persist();
     void Clear();
     void OnOpen();
-    void OnSave();
+    void OnSave(const char *encoding);
     wxWindow *bar = nullptr;
     wxStaticText *summary = nullptr;
     int scope = 0;
@@ -70,6 +78,9 @@ private:
     Items Pending() const;
     void Start(int filter, Item const *first = nullptr);
     void ShowItem(Item item, size_t count);
+    void RefreshBar();
+    void DescribeItem(Item const& item, size_t count);
+    void Approve(Item const& item);
     void StopFlow(bool stop = true);
     void Advance(bool confirm);
 };

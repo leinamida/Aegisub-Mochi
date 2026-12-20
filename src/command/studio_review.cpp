@@ -30,7 +30,7 @@
 
 namespace {
     wxString U(const std::string& s) { return wxString::FromUTF8(s.c_str()); }
-    std::string stamp(int ms) { return agi::Time(ms).GetAssFormatted(); }
+    std::string stamp(int ms) { return agi::Time(ms).GetAssFormatted(ms % 10 != 0); }
     void status(agi::Context *c, std::string text) { c->frame->StatusTimeout(U(text), 3000); }
     const char *const categories[] = {"翻译待定","时间轴","没听清","屏字"};
     const char *const filters[] = {"全部待查","手动标记","所有改动","文字改动","时间改动","新增与删除"};
@@ -56,12 +56,15 @@ namespace {
     std::string describe(StudioReview::Line const& l) {
         return stamp(l.start) + " – " + stamp(l.end) + "    " + l.style + "  ·  层 " +
             std::to_string(l.layer) + (l.actor.empty() ? "" : "    " + l.actor) +
-            (l.effect.empty() ? "" : "    " + l.effect) + "\n" + l.text;
+            (l.effect.empty() ? "" : "    " + l.effect) +
+            "    边距（左 / 右 / 垂直） " + std::to_string(l.margin[0]) + " / " +
+            std::to_string(l.margin[1]) + " / " + std::to_string(l.margin[2]) + "\n" + l.text;
     }
 }
 
 StudioReview::Line StudioReview::Read(AssDialogue const& d) {
-    return {d.Id, d.Start, d.End, d.Layer, d.Text.get(), d.Style.get(), d.Actor.get(), d.Effect.get()};
+    return {d.Id, d.Start.GetMilliseconds(), d.End.GetMilliseconds(), d.Layer,
+            d.Text.get(), d.Style.get(), d.Actor.get(), d.Effect.get(), d.Margin};
 }
 
 void AttachStudioReview(agi::Context *c) {
@@ -70,7 +73,10 @@ void AttachStudioReview(agi::Context *c) {
 
 StudioReview::StudioReview(agi::Context *context)
 : c(context), opened(c->subsController->AddFileOpenListener([this]{ OnOpen(); })),
-  saved(c->subsController->AddFileSaveListener([this]{ OnSave(); })) {
+  saved(c->subsController->AddFileSaveListener(&StudioReview::OnSave, this)),
+  // Undo and redo emit COMMIT_NEW. RefreshBar reads the event list only,
+  // so it is safe even before the editing selection has been rebound.
+  changed(c->ass->AddCommitListener([this]{ RefreshBar(); })) {
     Clear();
 }
 
@@ -81,6 +87,7 @@ void StudioReview::Reset() {
 }
 
 void StudioReview::Clear() {
+    scope = 0;
     serial = 0;
     initial.clear();
     checked.clear();
@@ -119,6 +126,7 @@ void StudioReview::Mark(int kind) {
         item.before = Read(*match);
     }
     marks.push_back(item);
+    RefreshBar();
     status(c, "已标记「" + item.label + "」  " + stamp(t) + "    待查标记 " + std::to_string(marks.size()) + " 条");
     Persist();
 }
@@ -154,6 +162,7 @@ StudioReview::Items StudioReview::Collect() const {
         else if (item.text && item.timing) item.label = "文字与时间";
         else if (item.text) item.label = "改字";
         else if (item.timing) item.label = "改轴";
+        else if (prev->margin != now->margin) item.label = "边距";
         else item.label = "属性";
         result.push_back(std::move(item));
     };
@@ -170,11 +179,16 @@ StudioReview::Items StudioReview::Collect() const {
     return result;
 }
 
-void StudioReview::Done(Item const& item) {
+void StudioReview::Approve(Item const& item) {
     if (item.serial) {
         std::erase_if(marks, [&](auto const& m){ return m.serial == item.serial; });
     }
     else checked[item.id] = item.after;
+}
+
+void StudioReview::Done(Item const& item) {
+    Approve(item);
+    RefreshBar();
     Persist();
 }
 
@@ -251,6 +265,7 @@ wxWindow *StudioReview::CreateBar(wxWindow *parent) {
     row->Add(title,0,wxALIGN_CENTER_VERTICAL | wxRIGHT,10);
     summary = new wxStaticText(bar,wxID_ANY,"",wxDefaultPosition,wxDefaultSize,
                                wxST_ELLIPSIZE_END | wxST_NO_AUTORESIZE);
+    summary->SetName("mochi-review-summary");
     summary->SetMinSize(bar->FromDIP(wxSize(90,-1)));
     row->Add(summary,1,wxALIGN_CENTER_VERTICAL);
     auto add = [&](const char *label, const char *help, void (StudioReview::*fn)()) {
@@ -276,21 +291,44 @@ StudioReview::Items StudioReview::Pending() const {
     return items;
 }
 
-void StudioReview::ShowItem(Item item,size_t count) {
-    current = std::move(item);
-    auto const& it = *current;
+// Redraw the queue after edits or marks without seeking, stealing focus,
+// interrupting playback, or implicitly approving an item removed by undo.
+void StudioReview::RefreshBar() {
+    if (!current || !summary) return;
+    auto items = Pending();
+    for (auto const& item : items) {
+        if (item.id == current->id && item.serial == current->serial) {
+            DescribeItem(item,items.size());
+            return;
+        }
+    }
+    auto label = U(std::string(filters[scope]) + " " + std::to_string(items.size()) +
+                   "  ·  当前项已移出待查，按「跳过」继续");
+    summary->SetLabelText(label);
+    summary->SetToolTip(label);
+}
+
+void StudioReview::DescribeItem(Item const& it,size_t count) {
     std::string label = std::string(filters[scope]) + " " + std::to_string(count) + "  ·  " +
         it.label + "  " + stamp(it.time) + (it.row ? "  第 " + std::to_string(it.row) + " 行" : "  时间点");
     if (it.before) label += (it.serial ? "  标记时  " : "  原稿  ") + it.before->text;
     summary->SetLabelText(U(label));
     summary->SetToolTip(U(label));
+}
+
+void StudioReview::ShowItem(Item item,size_t count) {
+    current = std::move(item);
+    auto const& it = *current;
+    // Keep shortcuts in their original context. In particular do not
+    // redirect a pending grid/audio Space event into the text control.
+    auto *editor = c->textSelectionController->GetControl();
+    bool keepFocus = editor && editor->HasFocus();
+    DescribeItem(it,count);
     bar->Show();
     bar->GetParent()->Layout();
     bar->Layout();
     Play({it},true);
-    if (it.after) {
-        if (auto *editor = c->textSelectionController->GetControl()) editor->SetFocus();
-    }
+    if (keepFocus && !editor->HasFocus()) editor->SetFocus();
     Persist();
 }
 
@@ -309,7 +347,10 @@ void StudioReview::Start(int filter, Item const *first) {
     if (!bar || !mayLeave(c)) return;
     scope = filter;
     auto items = Pending();
-    if (items.empty()) { status(c,"没有待校对的标记或改动"); return; }
+    if (items.empty()) {
+        status(c,scope && !Collect().empty() ? "此筛选没有待查项，可在「校对记录」切换范围" : "没有待校对的标记或改动");
+        return;
+    }
     auto chosen = std::find_if(items.begin(),items.end(),[&](auto const& item) {
         if (first) return item.id == first->id && item.serial == first->serial;
         return last && *last == std::make_pair(item.id,item.serial);
@@ -322,7 +363,7 @@ void StudioReview::ToggleFlow() {
         StopFlow();
         status(c,"已退出连续返校，未核对的项目仍保留");
     }
-    else Start(0);
+    else Start(scope);
 }
 
 void StudioReview::Advance(bool confirm) {
@@ -339,7 +380,7 @@ void StudioReview::Advance(bool confirm) {
                 return;
             }
             // Confirm the live revision, not the text from before editing.
-            Done(*it);
+            Approve(*it);
             it = items.erase(it);
         }
         else ++it;
@@ -351,6 +392,9 @@ void StudioReview::Advance(bool confirm) {
     if (items.empty()) {
         StopFlow();
         auto remaining = Collect().size();
+        scope = 0;
+        last.reset();
+        Persist();
         status(c,remaining ? "此筛选已核对完，其他待查 " + std::to_string(remaining) + " 条" : "本轮全部核对完毕");
         return;
     }
@@ -383,7 +427,7 @@ void StudioReview::List() {
     auto *filter = new wxChoice(&dlg,wxID_ANY);
     for (auto title : filters)
         filter->Append(U(title));
-    filter->SetSelection(0);
+    filter->SetSelection(scope);
     auto *summary = new wxStaticText(&dlg,wxID_ANY,"");
     header->Add(filter,0,wxALIGN_CENTER_VERTICAL);
     header->AddStretchSpacer();
@@ -418,7 +462,11 @@ void StudioReview::List() {
         int n = list->GetSelection();
         bool valid = n >= 0 && size_t(n) < shown.size();
         for (auto *b : {done,playAll,jump,flow}) b->Enable(valid);
-        if (!valid) { info->ChangeValue(U("暂无待查项目。播放时可用「校对 → 播放中标记」，本轮文字和时间修改会自动列出。")); return; }
+        if (!valid) {
+            info->ChangeValue(U(filter->GetSelection() ? "当前筛选没有待查项目，可切换到「全部待查」。" :
+                "暂无待查项目。播放时可用「校对 → 播放中标记」，本轮文字、时间和边距修改会自动列出。"));
+            return;
+        }
         auto const& entry = shown[n];
         std::string a = entry.serial ? "标记时    " : "原稿    ";
         a += entry.before ? describe(*entry.before) : (entry.serial ? "此处没有字幕" : "无");
@@ -452,7 +500,10 @@ void StudioReview::List() {
     populate(-1);
     dlg.Fit();
     dlg.CentreOnParent();
-    filter->Bind(wxEVT_CHOICE,[&](wxCommandEvent&){ populate(0); });
+    filter->Bind(wxEVT_CHOICE,[&](wxCommandEvent&){
+        scope = filter->GetSelection();
+        populate(0);
+    });
     list->Bind(wxEVT_LISTBOX,[&](wxCommandEvent&){ update(); });
     list->Bind(wxEVT_LISTBOX_DCLICK,[&](wxCommandEvent&){ if (jump->IsEnabled()) dlg.EndModal(wxID_OK); });
     done->Bind(wxEVT_BUTTON,[&](wxCommandEvent&){
@@ -461,7 +512,9 @@ void StudioReview::List() {
     });
     playAll->Bind(wxEVT_BUTTON,[&](wxCommandEvent&){ dlg.EndModal(wxID_APPLY); });
     flow->Bind(wxEVT_BUTTON,[&](wxCommandEvent&){ dlg.EndModal(wxID_FORWARD); });
+    int priorScope = scope;
     int action = dlg.ShowModal();
+    if (priorScope != scope) Persist();
     int i = list->GetSelection();
     if (action == wxID_OK && i>=0 && size_t(i)<shown.size()) Play({shown[i]},true);
     else if (action == wxID_FORWARD && i>=0 && size_t(i)<shown.size()) Start(filter->GetSelection(),&shown[i]);

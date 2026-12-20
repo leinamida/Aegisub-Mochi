@@ -1,6 +1,9 @@
 // Isolated fixture for testing an application build. Never included in production.
 #pragma once
 #include "ass_file.h"
+#ifdef TEST_REGRESS
+#include "base_grid.h"
+#endif
 #include "ass_dialogue.h"
 #include "selection_controller.h"
 #include "text_selection_controller.h"
@@ -9,6 +12,8 @@
 #include <wx/dialog.h>
 #include <wx/button.h>
 #include <wx/choice.h>
+#include <wx/checkbox.h>
+#include <wx/gauge.h>
 #include <wx/listctrl.h>
 #include <wx/menu.h>
 #include <wx/srchctrl.h>
@@ -16,6 +21,9 @@
 #include <wx/stc/stc.h>
 #include <wx/timer.h>
 #include <algorithm>
+#include <iomanip>
+#include <sstream>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -40,6 +48,7 @@ template<class F> void guarded(F f) {
 }
 #ifdef TEST_REGRESS
 #include "beta_checks.h"
+#include "video_checks.h"
 #endif
 void redirected_migrations() {
     guarded([] {
@@ -202,6 +211,7 @@ struct Fixture {
         RunStudioChecks(c,log);
         RunStudioTextChecks(c,log);
         beta_checks(c);
+        if (agi::fs::Exists(c->path->Decode("?user/旧书店.mp4"))) video_checks(c);
 #endif
         check(c->ass->Events.size()==1 && !c->subsController->IsModified(),"isolated blank document");
         auto *cmdptr=cmd::get(command);

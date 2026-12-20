@@ -150,5 +150,25 @@ int main() {
 	blocked = {{1,0,0,160},{2,1,170,280}};
 	auto variable_cut = plan(vfr[0],Align::Midpoint,blocked,variable,6);
 	check(variable_cut && variable_cut.cut==170,"VFR midpoint uses ASS precision before validation");
+	Framerate slow{0,2000,4000};
+	check(display(0,1000,slow,3).count()==1 && validate(0,1,slow,3)==Kind::Valid,
+	      "sub-1 fps timecodes preserve frame zero");
+	check(validate(1,1000,slow,3)==Kind::Invisible && !display(0,1000,unloaded,0).count(),
+	      "a later start or absent timecodes cannot create frame zero");
+	agi::Time srtEnd("00:00:01,004");
+	check(int(srtEnd)==1000 && srtEnd.GetMilliseconds()==1004,
+	      "SRT can read exact milliseconds without changing ASS rounding");
+	std::vector<Row> srt{{1,0,0,srtEnd.GetMilliseconds()},{2,1,1040,2000}};
+	check(scan(srt,fps,300).empty(),"no gap when an SRT line still occupies frame 25");
+	srt[1].start=1043;
+	auto exact=scan(srt,fps,300);
+	check(exact.size()==1 && exact[0].frame==26,"SRT blank falls at the actual millisecond frame");
+	auto exact_cut=plan(exact[0],Align::Midpoint,srt,fps,300,true);
+	check(exact_cut && exact_cut.cut==1023 &&
+	      plan(exact[0],Align::PreviousEnd,srt,fps,300,true).cut==1043 &&
+	      plan(exact[0],Align::NextStart,srt,fps,300,true).cut==1004,
+	      "SRT midpoint and endpoints preserve milliseconds");
+	srt[0].end=srt[1].start=exact_cut.cut;
+	check(scan(srt,fps,300).empty(),"millisecond repair leaves no frame gap");
 	std::cout << "QC CHECKS COMPLETE " << count << '\n';
 }

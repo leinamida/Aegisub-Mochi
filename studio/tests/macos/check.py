@@ -152,7 +152,10 @@ def main():
     parser.add_argument("--compile-only", action="store_true", help="Check fixture syntax only")
     parser.add_argument("--regress", action="store_true",
                         help="Include timing, editing, review persistence and playback checks")
+    parser.add_argument("--video-sample", type=Path, help="Optional 960x540 TV.601 MP4 for --regress")
     args = parser.parse_args()
+    if args.video_sample and not (args.regress and not args.compile_only and args.video_sample.is_file()):
+        parser.error("Pass a local test video with --regress and omit --compile-only")
     build = args.build.resolve()
     if not (build / "compile_commands.json").is_file():
         parser.error("Pass a configured Meson tree with --build")
@@ -176,6 +179,8 @@ def main():
     print("Disposable directory:", run, flush=True)
     os.environ["CLANG_MODULE_CACHE_PATH"] = str(run / "modules")
     compile_fixture(build, run, args.regress, False)
+    if args.video_sample:
+        shutil.copyfile(args.video_sample, run / "profile" / "旧书店.mp4")
     bundle(build, run, assets, Path(ninja).resolve())
 
 

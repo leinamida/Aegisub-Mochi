@@ -48,6 +48,7 @@
 
 #include <algorithm>
 #include <list>
+#include <unordered_map>
 
 #include <libaegisub/ass/time.h>
 #include <libaegisub/audio/provider.h>
@@ -591,10 +592,20 @@ void AudioTimingControllerDialogue::GetLabels(TimeRange const& range, std::vecto
 		out.push_back({prefix + wxString::Format("#%d  ", line.Row + 1) + text, times, active});
 	};
 	append(*current, active_line, true);
+	// Manual timing moves markers before the ASS model changes. Resolve all
+	// moved neighbours against their live ranges before testing visibility.
+	std::unordered_map<AssDialogue const*, TimeRange> pending;
+	for (auto const *row : modified_lines) {
+		if (row != &active_line && row->GetLine())
+			pending.emplace(row->GetLine(), *row);
+	}
 	for (auto const& line : context->ass->Events) {
-		if (&line == current || line.Comment || line.Style != current->Style || line.End <= line.Start)
+		if (&line == current || line.Comment || line.Style != current->Style)
 			continue;
-		append(line, {line.Start, line.End}, false);
+		if (auto it = pending.find(&line); it != pending.end())
+			append(line, it->second, false);
+		else if (line.End > line.Start)
+			append(line, {line.Start, line.End}, false);
 	}
 }
 
@@ -659,6 +670,9 @@ void AudioTimingControllerDialogue::DoCommit(bool user_triggered)
 
 		commit_connection.Unblock();
 		modified_lines.clear();
+		// A manual commit can stay on this row. Refresh the label cache for
+		// rounded ASS times even when there is no selection change.
+		if (user_triggered) AnnounceLabelChanged();
 	}
 }
 

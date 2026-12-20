@@ -15,7 +15,11 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
-#include <set>
+#include <algorithm>
+#include "../options.h"
+#include "../subtitle_format.h"
+#include <libaegisub/vfr.h>
+#include "studio_review_srt.h"
 
 namespace {
 using Line = StudioReview::Line;
@@ -53,21 +57,118 @@ std::string read_file(std::filesystem::path const& file) {
 void put(std::ostream& out, Line const& l) {
     out << l.id << ' ' << l.start << ' ' << l.end << ' ' << l.layer << ' '
         << std::quoted(l.text) << ' ' << std::quoted(l.style) << ' '
-        << std::quoted(l.actor) << ' ' << std::quoted(l.effect) << '\n';
+        << std::quoted(l.actor) << ' ' << std::quoted(l.effect)
+        << ' ' << l.margin[0] << ' ' << l.margin[1] << ' ' << l.margin[2] << '\n';
+}
+
+auto history_dir(std::filesystem::path const& file) {
+    return file.parent_path() / "history" / file.stem();
+}
+
+void write_atomic(std::filesystem::path const& file, std::string const& data) {
+    std::filesystem::create_directories(file.parent_path());
+    wxLogNull quiet;
+    wxTempFile temp(wxString::FromUTF8(file.string()));
+    require(temp.IsOpened() && temp.Write(data.data(),data.size()) && temp.Commit());
+}
+
+// ASS v1 snapshots were computed before the reader trimmed trailing whitespace
+// and actor fields. Only accept them if the actual serialized events match.
+bool legacy_ass_matches(std::string const& file, std::string const& hash, size_t count) {
+    if (!agi::fs::HasExtension(file,"ass")) return false;
+    std::ifstream input(file,std::ios::binary);
+    std::string row;
+    Digest d;
+    size_t found = 0;
+    while (std::getline(input,row)) {
+        if (!row.empty() && row.back() == '\r') row.pop_back();
+        if (!row.starts_with("Dialogue: ") && !row.starts_with("Comment: ")) continue;
+        d.append(row);
+        d.append("\n");
+        ++found;
+    }
+    return input.eof() && found == count && d.str() == hash;
+}
+
+// When a writer normalizes a field, only carry the normalized value into
+// revisions which actually had that field. Do not confirm newer edits.
+Line normalized_line(Line l, Line const& before, Line const& after) {
+    if (l.start == before.start) l.start = after.start;
+    if (l.end == before.end) l.end = after.end;
+    if (l.layer == before.layer) l.layer = after.layer;
+    if (l.style == before.style) l.style = after.style;
+    if (l.actor == before.actor) l.actor = after.actor;
+    if (l.effect == before.effect) l.effect = after.effect;
+    if (l.text == before.text) l.text = after.text;
+    if (l.margin == before.margin) l.margin = after.margin;
+    return l;
 }
 }
 
-void StudioReview::Snapshot() {
+void StudioReview::Snapshot(const char *saveEncoding) {
     auto const file = c->subsController->Filename();
-    filename = agi::fs::path(std::filesystem::weakly_canonical(file)).string();
-    Digest d;
+    filename = std::filesystem::weakly_canonical(file).string();
     diskIds.clear();
-    for (auto const& row : c->ass->Events) {
-        d.append(row.GetEntryData());
-        d.append("\n");
-        diskIds.push_back(row.Id);
+    normalized.clear();
+    savedSrt.clear();
+    diskSrt.clear();
+
+    // Inspect exactly what a subsequent Open will see, including charset,
+    // centisecond formatting, ASS trimming, and SRT's split/merge rules.
+    bool srt = agi::fs::HasExtension(file,"srt");
+    bool reread = saveEncoding && (srt || agi::fs::HasExtension(file,"ass") || agi::fs::HasExtension(file,"ssa"));
+    AssFile written;
+    if (reread) {
+        auto encoding = *saveEncoding ? saveEncoding : OPT_GET("App/Save Charset")->GetString();
+        auto reader = SubtitleFormat::GetReader(file,encoding.c_str());
+        reader->ReadFile(&written,file,0,encoding.c_str());
+        // The normal load path supplies a blank row when a writer emitted
+        // no events (e.g. exporting an all-comment SRT).
+        if (written.Events.empty()) written.Events.push_back(*new AssDialogue);
     }
-    signature = d.str();
+    auto const& disk = reread ? written.Events : c->ass->Events;
+    bool project = false;
+    if (reread && srt) {
+        for (auto const& row : c->ass->Events)
+            if (!row.Comment) savedSrt.push_back(Read(row));
+        for (auto const& row : disk) diskSrt.push_back(Read(row));
+        project = savedSrt.size() != diskSrt.size() || savedSrt.size() != c->ass->Events.size();
+        for (size_t i = 0; !project && i < savedSrt.size(); ++i)
+            project = savedSrt[i].start != diskSrt[i].start || savedSrt[i].end != diskSrt[i].end;
+        if (!project) {
+            savedSrt.clear();
+            diskSrt.clear();
+        }
+    }
+    if (!project) require(disk.size() == c->ass->Events.size());
+    auto live = c->ass->Events.begin();
+    Digest legacy, exact;
+    for (auto const& row : disk) {
+        auto entry = row.GetEntryData();
+        legacy.append(entry);
+        legacy.append("\n");
+        exact.append(std::to_string(row.Start.GetMilliseconds()));
+        exact.append(",");
+        exact.append(std::to_string(row.End.GetMilliseconds()));
+        exact.append(",");
+        exact.append(entry);
+        exact.append("\n");
+        if (project) {
+            diskIds.push_back(row.Id);
+            continue;
+        }
+        require(live->Comment == row.Comment);
+        diskIds.push_back(live->Id);
+        if (reread && !row.Comment) {
+            auto original = Read(*live), stored = Read(row);
+            stored.id = live->Id;
+            if (original != stored)
+                normalized.emplace(live->Id,std::make_pair(std::move(original),std::move(stored)));
+        }
+        ++live;
+    }
+    signature = exact.str();
+    legacySignature = legacy.str();
 }
 
 void StudioReview::OnOpen() {
@@ -75,6 +176,10 @@ void StudioReview::OnOpen() {
     filename.clear();
     revision.clear();
     diskIds.clear();
+    normalized.clear();
+    savedSrt.clear();
+    diskSrt.clear();
+    protectPrevious = false;
     notice.clear();
     Clear();
     if (!c->subsController->HasFilename()) return;
@@ -89,14 +194,16 @@ void StudioReview::OnOpen() {
     }
 }
 
-void StudioReview::OnSave() {
+void StudioReview::OnSave(const char *encoding) {
     // A failed review write must never turn a successful subtitle save into
     // an error, or leave Save As pointing at the previous file's journal.
     try {
         auto previous = filename;
-        Snapshot();
+        Snapshot(encoding ? encoding : "");
         if (filename != previous) {
-            revision = digest(read_file(local_file(c,filename)));
+            auto prior = read_file(local_file(c,filename));
+            revision = digest(prior);
+            protectPrevious = !prior.empty();
             notice.clear();
         }
         Persist();
@@ -119,31 +226,69 @@ void StudioReview::Persist() {
             return;
         }
 
+        // A conflict starts a separate round. Keep the previous journal
+        // byte-for-byte before replacing it, even after Save As or a mark.
+        if (protectPrevious && !previous.empty()) {
+            auto backup = history_dir(file) / (revision + ".review");
+            if (!std::filesystem::exists(backup)) write_atomic(backup,previous);
+            require(read_file(backup) == previous);
+        }
+
         std::ostringstream out;
         out << std::quoted(filename) << ' ' << signature << ' ' << diskIds.size() << '\n';
         for (auto id : diskIds) out << id << ' ';
-        out << '\n' << initial.size() << '\n';
-        for (auto const& [id,line] : initial) put(out,line);
-        out << checked.size() << '\n';
-        for (auto const& [id,line] : checked) {
-            out << id << ' ' << int(line.has_value()) << '\n';
-            if (line) put(out,*line);
+        auto emit = [&](auto const& baseline, auto const& approved, Items const& pending, auto const& cursor) {
+            out << '\n' << baseline.size() << '\n';
+            for (auto const& [id,line] : baseline) put(out,line);
+            out << approved.size() << '\n';
+            for (auto const& [id,line] : approved) {
+                out << id << ' ' << int(line.has_value()) << '\n';
+                if (line) put(out,*line);
+            }
+            out << pending.size() << '\n';
+            for (auto const& mark : pending) {
+                out << mark.id << ' ' << mark.time << ' ' << mark.serial << ' '
+                    << std::quoted(mark.label) << ' ' << int(mark.before.has_value()) << '\n';
+                if (mark.before) put(out,*mark.before);
+            }
+            out << (cursor ? cursor->first : 0) << ' ' << (cursor ? cursor->second : 0)
+                << ' ' << scope << '\n';
+        };
+        if (!savedSrt.empty() || !diskSrt.empty()) {
+            auto baseline = initial;
+            auto approved = checked;
+            auto pending = marks;
+            auto cursor = last;
+            try {
+                studio::review::project_srt(savedSrt,diskSrt,baseline,approved,pending,cursor);
+            }
+            catch (std::runtime_error const&) {
+                notice = "SRT 行无法安全对应，旧进度已保留。请另存为 ASS 以保存当前进度。";
+                if (c->frame) c->frame->StatusTimeout(wxString::FromUTF8(notice),6000);
+                return;
+            }
+            emit(baseline,approved,pending,cursor);
         }
-        out << marks.size() << '\n';
-        for (auto const& mark : marks) {
-            out << mark.id << ' ' << mark.time << ' ' << mark.serial << ' '
-                << std::quoted(mark.label) << ' ' << int(mark.before.has_value()) << '\n';
-            if (mark.before) put(out,*mark.before);
+        else if (!normalized.empty()) {
+            auto baseline = initial;
+            auto approved = checked;
+            for (auto const& [id, pair] : normalized) {
+                auto const& [before,after] = pair;
+                if (auto i = baseline.find(id); i != baseline.end())
+                    i->second = normalized_line(i->second,before,after);
+                if (auto i = approved.find(id); i != approved.end() && i->second == before)
+                    i->second = after;
+            }
+            emit(baseline,approved,marks,last);
         }
-        out << (last ? last->first : 0) << ' ' << (last ? last->second : 0) << '\n';
+        else emit(initial,checked,marks,last);
+
         auto body = out.str();
-        auto data = "MochiReview/1 " + digest(body) + "\n" + body;
+        auto data = "MochiReview/2 " + digest(body) + "\n" + body;
         require(data.size() <= limit && out.good());
-        std::filesystem::create_directories(file.parent_path());
-        wxLogNull quiet;
-        wxTempFile temp(wxString::FromUTF8(file.string()));
-        require(temp.IsOpened() && temp.Write(data.data(),data.size()) && temp.Commit());
+        write_atomic(file,data);
         revision = digest(data);
+        protectPrevious = false;
         notice.clear();
     }
     catch (...) {
@@ -153,22 +298,54 @@ void StudioReview::Persist() {
 }
 
 void StudioReview::Restore() {
-    auto data = read_file(local_file(c,filename));
+    auto file = local_file(c,filename);
+    auto data = read_file(file);
     revision = digest(data);
     if (data.empty()) return;
+    if (ReadRecord(data)) {
+        if (c->frame) c->frame->StatusTimeout(wxString::FromUTF8("已恢复本机返校记录"),3500);
+        return;
+    }
+    protectPrevious = true;
+    notice = "字幕内容已变化。旧记录受保护，恢复对应版本并重开可续校。";
+    // When a previous subtitle version is restored, prefer its newest
+    // verified snapshot. A damaged archive must not block other candidates.
+    auto dir = history_dir(file);
+    if (std::filesystem::exists(dir)) {
+        std::vector<std::pair<std::filesystem::file_time_type,std::filesystem::path>> candidates;
+        for (auto const& entry : std::filesystem::directory_iterator(dir)) {
+            if (entry.path().extension() == ".review" && entry.is_regular_file() && !entry.is_symlink())
+                candidates.emplace_back(entry.last_write_time(),entry.path());
+        }
+        std::sort(candidates.rbegin(),candidates.rend());
+        for (auto const& entry : candidates) {
+            try {
+                if (!ReadRecord(read_file(entry.second))) continue;
+                notice = "已找回与这份字幕匹配的历史进度。其他版本仍受保护。";
+                break;
+            }
+            catch (...) { }
+        }
+    }
+    if (c->frame) c->frame->StatusTimeout(wxString::FromUTF8(notice),5000);
+}
+
+bool StudioReview::ReadRecord(std::string const& data) {
     auto end = data.find('\n');
     require(end != std::string::npos);
     auto body = data.substr(end + 1);
-    require(data.substr(0,end) == "MochiReview/1 " + digest(body));
+    auto checksum = digest(body);
+    bool legacy = data.substr(0,end) == "MochiReview/1 " + checksum;
+    require(legacy || data.substr(0,end) == "MochiReview/2 " + checksum);
     std::istringstream in(body);
     std::string path, hash;
     size_t count;
     require(bool(in >> std::quoted(path) >> hash >> count) && path == filename);
-    if (hash != signature || count != diskIds.size()) {
-        notice = "磁盘字幕与上次记录不一致，已开始新一轮，未套用旧标记。";
-        if (c->frame) c->frame->StatusTimeout(wxString::FromUTF8(notice),5000);
-        return;
+    if (count != diskIds.size()) return false;
+    if (legacy) {
+        if (hash != legacySignature && !legacy_ass_matches(filename,hash,count)) return false;
     }
+    else if (hash != signature) return false;
     std::map<int,int> ids;
     for (auto fresh : diskIds) {
         int old;
@@ -188,7 +365,19 @@ void StudioReview::Restore() {
         require(bool(in >> l.id >> l.start >> l.end >> l.layer >> std::quoted(l.text)
                         >> std::quoted(l.style) >> std::quoted(l.actor) >> std::quoted(l.effect)));
         require(l.id != 0 && l.start >= 0 && l.end >= 0 && l.start <= 36000000 && l.end <= 36000000);
+        if (!legacy)
+            require(bool(in >> l.margin[0] >> l.margin[1] >> l.margin[2]));
         l.id = remap(l.id);
+        // v1 stored neither margins nor sub-centisecond timing. Adopt the
+        // loaded values where the previous format had no information.
+        if (legacy) {
+            if (auto it = initial.find(l.id); it != initial.end()) {
+                auto const& actual = it->second;
+                l.margin = actual.margin;
+                if (l.start == int(agi::Time(actual.start))) l.start = actual.start;
+                if (l.end == int(agi::Time(actual.end))) l.end = actual.end;
+            }
+        }
         return l;
     };
     auto size = [&] {
@@ -226,6 +415,8 @@ void StudioReview::Restore() {
     }
     int id, number;
     require(bool(in >> id >> number));
+    int restoredScope = 0;
+    if (!legacy) require(bool(in >> restoredScope) && restoredScope >= 0 && restoredScope <= 5);
     in >> std::ws;
     require(in.eof());
     // Install only after the entire file has passed validation.
@@ -233,6 +424,7 @@ void StudioReview::Restore() {
     checked.swap(done);
     marks.swap(pending);
     serial = latest;
+    scope = restoredScope;
     if (id || number) last = std::make_pair(remap(id),number);
-    if (c->frame) c->frame->StatusTimeout(wxString::FromUTF8("已恢复本机返校记录"),3500);
+    return true;
 }

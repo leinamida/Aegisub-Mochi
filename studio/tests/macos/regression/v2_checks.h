@@ -107,6 +107,18 @@
                   fix->IsEnabled() && !undo->IsEnabled(), "three repair choices, midpoint default and empty local history");
             check(pressButton(ignore) && !fix->IsEnabled() && snapshot()==sameLayer,
                   "ignoring a flash disables its repair");
+            auto selectIssue = [&](int index) {
+                box->SetSelection(index);
+                wxCommandEvent event(wxEVT_LISTBOX,box->GetId());
+                event.SetEventObject(box);
+                event.SetInt(index);
+                return box->GetEventHandler()->ProcessEvent(event);
+            };
+            check(selectIssue(1) && fix->IsEnabled() && pressButton(fix) && row(3)->End==1980 &&
+                  box->GetCount()==2 && box->GetString(0).StartsWith(wxString::FromUTF8("已忽略")),
+                  "repairing the next seam preserves the ignored gap at the other end");
+            check(pressButton(undo) && snapshot()==sameLayer && selectIssue(0) && !fix->IsEnabled(),
+                  "undoing a neighbouring repair also preserves the ignore decision");
             check(pressButton(ignore) && fix->IsEnabled() && snapshot()==sameLayer,
                   "restoring a flash re-enables repair without changing timings");
             auto selectMethod = [&](int index) {
@@ -233,7 +245,15 @@
     video->PlayReview({{0,160}});
     finishPlayback();
     check(latest<1300 && !video->IsPlaying(), "manual stop discards outstanding ranges");
-    project->CloseVideo();
+    {
+        bool timesCleared=false, keysCleared=false;
+        auto cleared=[&] { return !project->VideoProvider() && !project->Timecodes().IsLoaded()
+                                && project->Keyframes().empty(); };
+        agi::signal::Connection tc(project->AddTimecodesListener([&] { timesCleared=cleared(); }));
+        agi::signal::Connection kf(project->AddKeyframesListener([&] { keysCleared=cleared(); }));
+        project->CloseVideo();
+        check(cleared() && timesCleared && keysCleared,"closing video clears embedded timing before notifying both listeners");
+    }
     latest=-1;
     video->PlayReview({{0,160},{1300,1500}});
     finishPlayback();
@@ -242,4 +262,52 @@
     cmd::call("studio/review/next",c);
     check(audio->IsPlaying(),"audio-only mark and playback");
     audio->Stop();
+    {
+        auto dir=c->path->Decode("?user");
+        auto codes=dir/"qc-timecodes.txt", keys=dir/"qc-keyframes.txt", srt=dir/"qc-time.srt";
+        std::ofstream(codes) << "# timecode format v2\n0\n50\n100\n";
+        std::ofstream(keys) << "# keyframe format v1\nfps 20\n0\n2\n";
+        std::ofstream(srt) << "1\n00:00:00,000 --> 00:00:01,004\nA\n\n"
+                              "2\n00:00:01,040 --> 00:00:02,000\nB\n\n"
+                              "3\n00:00:02,033 --> 00:00:03,000\nC\n";
+        agi::MRUManager mediaMru(dir/"qc-mru.json", "{}");
+        config::mru=&mediaMru;
+        auto dummy=dummy_mru.GetEntry("Video",0);
+        project->LoadVideo(dummy);
+        project->LoadTimecodes(codes);
+        project->LoadKeyframes(keys);
+        project->LoadVideo(dummy);
+        project->CloseVideo();
+        check(project->CanCloseTimecodes() && project->Timecodes().TimeAtFrame(1)==50 &&
+              project->CanCloseKeyframes() && project->Keyframes()==std::vector<int>({0,2}),
+              "explicit timecodes and keyframes survive provider reload and video close");
+        auto linked=OPT_GET("App/Auto/Load Linked Files")->GetInt();
+        OPT_SET("App/Auto/Load Linked Files")->SetInt(1);
+        project->CloseSubtitles();
+        OPT_SET("App/Auto/Load Linked Files")->SetInt(linked);
+        check(!project->CanCloseTimecodes() && !project->Timecodes().IsLoaded() &&
+              !project->CanCloseKeyframes() && project->Keyframes().empty(),
+              "unloading linked files for a new project removes previous sidecars");
+        project->LoadSubtitles(srt,"UTF-8",false);
+        project->LoadVideo(dummy);
+        bool repaired=false;
+        dialogs.handle=[&](wxDialog* d) {
+            wxListBox *box=nullptr;
+            for (auto *child:d->GetChildren()) if (auto *b=dynamic_cast<wxListBox*>(child)) box=b;
+            auto *fix=dynamic_cast<wxButton*>(wxWindow::FindWindowByLabel(wxString::FromUTF8("修复并跳下一处"),d));
+            check(box && box->GetCount()==1 && fix && fix->IsEnabled(),"SRT ignores a false 1.004 to 1.040 flash");
+            wxCommandEvent press(wxEVT_BUTTON,fix->GetId());
+            press.SetEventObject(fix);
+            repaired=fix->GetEventHandler()->ProcessEvent(press);
+            return wxID_CANCEL;
+        };
+        cmd::call("time/qc/list",c);
+        dialogs.handle={};
+        check(repaired && row(0)->End.GetMilliseconds()==1004 && row(1)->End.GetMilliseconds()==2016 &&
+              row(2)->Start.GetMilliseconds()==2016,"SRT midpoint repair uses milliseconds on both edges");
+        c->subsController->Undo();
+        check(row(2)->Start.GetMilliseconds()==2033,"SRT undo restores the exact original edge");
+        project->CloseVideo();
+        config::mru=&dummy_mru;
+    }
 }

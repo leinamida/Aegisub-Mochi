@@ -193,9 +193,9 @@ bool match_new_video(agi::Context *c, const AsyncVideoProvider *video) {
 		warning += to_wx("HDR 或广色域视频的字幕颜色可能与画面不一致。");
 	}
 
-	bool prompt = mode == 0 && (layout_action == MissingLayoutResAction::Prompt ||
-		matrix_action == MissingYCbCrMatrixAction::Prompt || !warning.empty());
-	if (prompt || warn_hdr) {
+	// The combined prompt also confirms PlayRes. Per-field preferences
+	// control which optional headers are written, even when neither asks.
+	if (mode == 0 || warn_hdr) {
 		auto size = wxString::Format(to_wx("%d × %d"), width, height);
 		auto unset = to_wx("按偏好留空");
 		auto color = to_wx(matrix);
