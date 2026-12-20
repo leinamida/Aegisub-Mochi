@@ -1,0 +1,92 @@
+// Only invoked from the isolated regression build, after the old synthetic suites.
+void beta_checks(agi::Context *c) {
+    auto &r=*c->studioReview;
+    auto &s=*c->subsController;
+    auto *p=c->project.get();
+    auto &events=c->ass->Events;
+    auto dir=c->path->Decode("?user");
+    auto a=dir/"旧书店.ass", b=dir/"校对副本.ass";
+    auto load=[&](auto path){p->LoadSubtitles(path,"UTF-8",false);};
+    auto label=[](int key){ return std::string("Ctrl-Alt-")+char('0'+key); };
+    for (auto [key,name]:{std::pair{7,"flow"},std::pair{8,"confirm"},std::pair{9,"replay"}})
+        for (auto zone : {"Subtitle Edit Box","Audio","Subtitle Grid"})
+            check(hotkey::inst->Scan(zone,label(key),false)==std::string("studio/review/")+name,"Beta 3 shortcut "+label(key)+" "+zone);
+    auto &first=events.front();
+    first.Text="初稿";
+    first.Start=500;
+    first.End=900;
+    auto *second=new AssDialogue;
+    second->Text="第二行";
+    second->Start=1000;
+    second->End=2000;
+    events.push_back(*second);
+    auto *third=new AssDialogue;
+    third->Text="原稿第三行";
+    third->Start=2500;
+    third->End=3500;
+    events.push_back(*third);
+    c->ass->Commit("seed",AssFile::COMMIT_DIAG_FULL);
+    r.Reset();
+    s.Save(a);
+    check(s.HasFilename() && !s.IsModified(),"real save and normal edit state");
+    c->selectionController->SetSelectionAndActive({&first},&first);
+    r.Mark(0);
+    first.Text="【引号】\"" "\\" "检查";
+    second->End=2010;
+    third->Comment=true;
+    c->ass->Commit("rev",AssFile::COMMIT_DIAG_FULL);
+    auto all=r.Collect();
+    check(all.size()==4,"mark, text, time, deleted items tracked");
+    r.Done(all[2]);
+    s.Save(a);
+    int old=first.Id;
+    p->CloseSubtitles();
+    check(r.Collect().empty(),"untitled state does not inherit previous session");
+    load(a);
+    check(events.front().Id!=old,"reopening assigns fresh runtime IDs");
+    all=r.Collect();
+    check(all.size()==3 && all[0].serial && all[0].id==events.front().Id && all[0].before && all[0].after && all[1].before && all[1].after &&
+        all[0].before->text=="初稿" && all[1].before->text=="初稿" && all[1].after->text==events.front().Text.get() &&
+        !all[2].after, "reopen restores original, checked state, mark, deletion and quote escaping");
+    cmd::call("studio/review/flow",c);
+    check(r.InFlow() && c->selectionController->GetActiveLine()==&events.front(),"flow starts on restored mark");
+    cmd::call("studio/review/replay",c);
+    check(r.Collect().size()==3 && r.InFlow(),"replay does not confirm");
+    cmd::call("studio/review/confirm",c);
+    check(r.InFlow() && r.Collect().size()==2,"approve mark and queue next change");
+    events.front().Text="核对时改字";
+    c->ass->Commit("flowedit",AssFile::COMMIT_DIAG_TEXT);
+    r.Confirm();
+    check(r.Collect().size()==1 && !r.Collect()[0].after,"flow confirms edited version, not the original");
+    r.Skip();
+    check(r.InFlow() && r.Collect().size()==1,"skip preserves last pending item");
+    r.Confirm();
+    check(!r.InFlow() && r.Collect().empty(),"flow automatically stops at end");
+    s.Save(a);
+    p->CloseSubtitles();
+    load(a);
+    check(r.Collect().empty(),"approved revisions survive close");
+    events.front().Text="再次改动";
+    c->ass->Commit("rev2",AssFile::COMMIT_DIAG_TEXT);
+    check(r.Collect().size()==1,"further modification reopens checked item");
+    s.Save(b);
+    r.Mark(1);
+    check(!s.IsModified(),"a standalone mark leaves subtitle save state untouched");
+    p->CloseSubtitles();
+    load(a);
+    check(r.Collect().empty(),"Save As keeps old journal independent");
+    p->CloseSubtitles();
+    load(b);
+    check(r.Collect().size()==2,"Save As and post-save mark persisted independently");
+    r.ToggleFlow();
+    p->CloseSubtitles();
+    check(!r.InFlow(),"closing project hides native flow bar");
+    { std::ofstream out(b,std::ios::app); out << "Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,外部改稿" << std::endl; }
+    load(b);
+    check(events.size()==4 && r.Collect().empty(),"external edit cannot inherit stale runtime IDs");
+    r.Mark(3); r.Reset();
+    p->CloseSubtitles(); load(b);
+    check(r.Collect().empty(),"new round persists its reset state");
+    p->CloseSubtitles();
+    log<<"BETA 3 REVIEW PASS"<<std::endl;
+}

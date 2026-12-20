@@ -61,6 +61,17 @@ The upstream bundle step may download the English dictionaries. [finish_bundle.p
 
 This recipe builds resources from the checkout. The 1.0 Beta 1 DMG reuses prebuilt localization, icons and bundled automation resources, omits the English dictionaries and uses an explicit version string. Its executable was stripped of debug symbols and build rpaths. The [path cleanup tool](redact_build_paths.py) was used before signing to replace known build paths embedded by this specific x86_64 static dependency build. It is unnecessary for normal developer builds. Resource sets and version strings can therefore differ. No existing Aegisub installation, user profile or personal media is required.
 
+## Native window regression tests
+
+Run these from the checkout root against a trusted macOS build. The first command checks the test code without launching an app. The second creates a separate test bundle under the system temporary directory using the resources from the local build.
+
+```sh
+python3 studio/tests/macos/check.py --build build-studio --regress --compile-only
+python3 studio/tests/macos/check.py --build build-studio --regress --assets build-studio/Aegisub.app
+```
+
+Launch the printed test executable once with no arguments. It opens a real window, uses a disposable profile and checks the shortcut guide, editing, timing, flash repairs, playback and review recovery. Inspect the printed `integration.log` path for the final `RESULT OK` line. Omit `--regress` for just the shortcut guide and migration checks. Keep test bundles separate from release artifacts.
+
 ## Manual smoke test
 
 At 25 fps, use three lines of the same style at 0–1.00 s, 1.04–2.04 s and 2.00–3.00 s. Check for one blank frame followed by a one-frame overlap. On the first row, press Command–Option–2. The first boundary should become shared. The other overlap should remain. Open the review list to check both changed rows, then undo once. During playback, add a mark and check that the current selection stays unchanged.
