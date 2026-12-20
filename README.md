@@ -1,10 +1,18 @@
-# Aegisub Studio 2
+# Aegisub Mochi · 麻薯字幕 🍡
 
-A macOS fork of [TypesettingTools/Aegisub](https://github.com/TypesettingTools/Aegisub) based on [v3.5.1](https://github.com/TypesettingTools/Aegisub/tree/v3.5.1). Studio adds native dialogue timing, Chinese IME support and review tools. This is an independent preview maintained in this fork.
+为连续打轴、中文改稿和返校做的 macOS 字幕编辑器。基于 [TypesettingTools/Aegisub 3.5.1](https://github.com/TypesettingTools/Aegisub/tree/v3.5.1) 独立开发，改进直接集成在编辑器里。打开菜单栏的 **校对** 就能开始。
 
-这是面向 macOS 的非官方试用版。重点改进连续打轴、中文输入、改稿和返校。使用时打开菜单栏的 **校对**。目前验证环境为 Intel Mac，使用独立的 `Aegisub Studio 2` 配置目录。
+**[下载 1.0 Beta 1 · Intel Mac 版 DMG](https://github.com/leinamida/Aegisub-Mochi/releases/download/mochi-1.0.0-beta.1/Aegisub-Mochi-1.0.0-beta.1-macOS-x86_64.dmg)**　[发布说明与 SHA-256](https://github.com/leinamida/Aegisub-Mochi/releases/tag/mochi-1.0.0-beta.1)　[中文安装教程](studio/安装与快捷键.txt)　[使用手册](studio/README.md)
 
-[使用与限制](studio/README.md) · [macOS 构建](studio/macos/README.md) · [回归测试](studio/tests/run.py) · [提交记录](https://github.com/leinamida/Aegisub-Studio/commits/studio-2/)
+> 需要 macOS 13 或更高版本。此包为 Intel x86_64 构建，在 Apple 芯片上未实测。使用本地临时签名，未经 Apple 公证。请先核对下载来源和发布页上的 SHA-256。
+
+## 第一次打开
+
+1. 双击 DMG，把 **Aegisub Mochi** 拖进 **Applications**。把“练习字幕.ass”复制到桌面，推出磁盘映像。
+2. 从“应用程序”启动。如果 macOS 提示无法验证开发者，确认来源和校验值后，按 [Apple 的说明](https://support.apple.com/zh-cn/102445) 从“系统设置 → 隐私与安全性”允许这一次打开。遇到损坏或恶意软件警告请停止。
+3. 按 `⌘O` 打开练习字幕，允许载入关联文件。练习自带虚拟视频和静音音轨。按 `⌘⇧G` 找到一帧空白和一帧重叠，再按[练习步骤](studio/README.md)试改其中一处。
+
+## 一轮校对怎么做
 
 | 场景 | 快捷键 | 操作 |
 | --- | --- | --- |
@@ -15,10 +23,13 @@ A macOS fork of [TypesettingTools/Aegisub](https://github.com/TypesettingTools/A
 | 返校 | `⌘⌥R / N / P` | 看修改记录、跳下一处、只回放改过的地方 |
 | 查闪帧 | `⌘⇧G` · `⌘⌥G` | 看清单，或跳到下一处疑点并试听 |
 
-**构建前请读 [Studio 构建说明](studio/macos/README.md)**。本分支依赖配套的 wxWidgets 3.4.0 Cocoa 补丁。下面保留了上游文档，其中通用 macOS 步骤没有这个补丁。
+改完后，先看完本轮记录再关闭字幕。标记与核对状态不会写入 ASS。麻薯使用独立的 `~/Library/Application Support/Aegisub Mochi/`，不自动迁移旧配置。建议用字幕副本试用。
 
-- `studio-2` 是本分支，`master` 保留上游代码。查看[相对官方基线的改动](https://github.com/leinamida/Aegisub-Studio/compare/088ca6caa878209e279871f8897273f49342372b...studio-2)。
-- 本仓库发布源码和合成测试，不包含个人项目、用户配置或预编译应用。请参阅 [Aegisub 许可](LICENCE)和 [wxWidgets 许可](studio/patches/wxWidgets-LICENCE.txt)。
+## 开发与许可
+
+- [macOS 编译与重新链接](studio/macos/README.md) · [回归测试](studio/tests/run.py) · [相对上游的改动](https://github.com/leinamida/Aegisub-Mochi/compare/088ca6caa878209e279871f8897273f49342372b...mochi)
+- 当前开发分支为 `mochi`，`master` 保留上游代码。此分支需要配套的 wxWidgets 3.4.0 Cocoa 补丁，构建时请先阅读上面的 macOS 说明。
+- [Aegisub 许可](LICENCE) · [wxWidgets 许可](studio/patches/wxWidgets-LICENCE.txt) · [依赖来源及许可收集脚本](studio/macos/collect_licenses.py)。发布包中的完整说明位于应用内的 `Contents/Resources/Licenses/`。
 
 ---
 

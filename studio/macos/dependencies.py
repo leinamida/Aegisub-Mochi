@@ -75,7 +75,7 @@ def archive(f, expected, urls, fetch):
                 print("Hash rejected", f.name, sha, file=sys.stderr)
                 continue
             with tmp.open("rb") as fp:
-                if not fp.read(8).startswith((b"\x1f\x8b", b"\xfd7zXZ", b"PK\x03\x04")):
+                if not fp.read(8).startswith((b"\x1f\x8b", b"\xfd7zXZ", b"PK\x03\x04", b"BZh")):
                     print("Not expected archive type", f.name, file=sys.stderr)
                     continue
             tmp.replace(f)
@@ -84,7 +84,7 @@ def archive(f, expected, urls, fetch):
     raise ValueError("source download failed: " + f.name)
 
 
-def handle(name, fetch):
+def handle(name, fetch, archive=archive):
     if name == "wx":
         archive(CACHE / "wxWidgets-3.4.0.tar.bz2",
                 "e23668b201f7be4379db70006e307414657a1739300c3720f5915947533031f9",

@@ -1,4 +1,8 @@
 {
+    "Subtitle Edit Box" : {
+        "grid/line/next/create" : ["Alt-Enter", "KP_Enter"],
+        "audio/play/line" : ["Tab"]
+    },
     "Default" : {
         "edit/line/word/prev" : ["Ctrl-Alt-U"],
         "edit/line/word/next" : ["Ctrl-Alt-J"],
